@@ -14,9 +14,13 @@
 // gesendet:true; eine fehlende oder unlesbare Antwort ist unklar:true (der Service Worker macht daraus uncertain), nur eine ausdrueckliche
 // Absage des Buchs ist abgelehnt:true. Jeder Auftrag traegt eine Nummer (auftragId): dieselbe Nummer sendet im Tab nie zweimal.
 // Warten und Nachfragen macht der Service Worker: Zeitgeber eines Hintergrund-Tabs drosselt Chrome.
+// 09.12.2026 (orbit-back-4, Betreiber: „Baue mal einfach das was du denkst was uns mehr Wetten ermöglicht und eventuell bessere Quoten bei Orbit, auch wenn
+// mal was nicht angenommen wird.“): GEDULDIGE Order vor dem Anpfiff. setzen mit geduld:true und stufe „besser“ stellt die Order ueber den besten
+// Back-Preis (geduldPreis), stufe „markt“ zur Mindestquote; beide duerfen stehen bleiben, auch wenn der Markt gerade unter der Mindestquote liegt.
+// art „lage“ liest Stand der eigenen Orders und das Preisbild in einem Zug. Live und ohne geduld bleibt alles wie in orbit-back-3.
 (() => {
   "use strict";
-  const KERN = "orbit-back-3";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
+  const KERN = "orbit-back-4";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
   if (window.__engineOrbit && window.__engineOrbit.kern === KERN) return;
 
   // Wie handleOrbitPlace (background.js): 3 % Provision auf den Netto-Gewinn, Grenzen des Auftragswegs, Orbits Preisleiter.
@@ -37,6 +41,35 @@
   const eff = (roh) => (roh > 1 ? Math.round((1 + (roh - 1) * (1 - PROVISION)) * 1000) / 1000 : null);
   const rohMin = (e) => 1 + (Number(e) - 1) / (1 - PROVISION);
   const warte = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Groesster Preis auf der Leiter ≤ p; die Stufe darunter / darueber (p liegt auf der Leiter).
+  function leiterAb(p) {
+    if (!(p >= 1.01)) return null; if (p >= 1000) return 1000;
+    let unten = 1.01;
+    for (const [bis, st] of LEITER) {
+      if (p <= bis + 1e-9) { const n = Math.floor((p - unten) / st + 1e-9); return Math.round((unten + n * st) * 100) / 100; }
+      unten = bis;
+    }
+    return 1000;
+  }
+  const stufeUnter = (p) => leiterAb(p - 1e-6), stufeUeber = (p) => leiterAuf(p + 1e-6);
+
+  // 09.12.2026 GEDULD: Preis der ersten Order. Wie besserPreis in arb-core.js (Lay-Seite, vom Betreiber am 19./20.10. so bestellt) gespiegelt fuer BACK:
+  // „Versuche doch mal da einfach ein paar Prozent mehr herauszuholen … Bei wenig Liqui kann man forsch sein, bei sehr hoher eher nur 2 %“ und
+  // „ICH würde manuell niemals nur den angezeigten Preis einstellen, nicht mal bei hoher Liqui.“
+  //   Ziel = bester Back-Preis × (1 + k), k nach Tiefe beider Seiten 5 / 3 / 2 % (unter 300 € / unter 2000 € / darueber), abwaerts auf die Leiter.
+  //   Hoechstens die Stufe UNTER dem besten Lay-Preis: dort steht die Order vorne in der Schlange der Layer. Ist zwischen Back und Lay keine Stufe
+  //   frei, stellt sie sich AM besten Lay-Preis an (schlange). Mindestens eine Stufe ueber dem besten Back-Preis. Nie unter der Mindestquote (grenze).
+  //   Ohne Back-Preis (kein Layer im Markt): zur Mindestquote.
+  function besserSatz(tiefe) { return tiefe < 300 ? 0.05 : (tiefe < 2000 ? 0.03 : 0.02); }
+  function geduldPreis(back, lay, grenze, tiefe) {
+    const B = Number(back) > 1 ? Number(back) : null, L = Number(lay) > 1 ? Number(lay) : null, G = Number(grenze), k = besserSatz(Number(tiefe) || 0);
+    if (!B || !(B < 1000)) return { preis: G, k, schlange: false, ziel: null };
+    let ziel = leiterAb(B * (1 + k)), schlange = false;
+    if (L && L > B + 1e-9) { const innen = stufeUnter(L); schlange = !(innen > B + 1e-9); ziel = Math.min(ziel, schlange ? L : innen); }
+    ziel = Math.max(ziel, stufeUeber(B));
+    if (L && L > B + 1e-9) ziel = Math.min(ziel, L);
+    return { preis: Math.round(Math.max(G, ziel) * 100) / 100, k, schlange, ziel };   // Orbits Leiter hat hoechstens zwei Stellen
+  }
 
   function csrf() {
     const m = document.cookie.match(/(?:^|;\s*)CSRF-TOKEN=([^;]+)/);
@@ -141,7 +174,11 @@
   // MINDESTQUOTE: p.minOdds ist EFFEKTIV (nach 3 % Provision), wie in handleOrbitPlace und im Board. Geprueft und gesetzt wird der ROHE Preis:
   // effektiv → roh → aufwaerts auf die Leiter = Limit der Order. Der beste Back-Preis muss mindestens dieses Limit sein; die Boerse fuellt zu den
   // besten Preisen ≥ Limit.
+  // 09.12.2026: a.geduld (nur vor dem Anpfiff): ein Back-Preis unter der Mindestquote (oder gar keiner) ist kein Grund zur Absage, die Order darf zur
+  // Mindestquote stehen und warten. Alle anderen Pruefungen gelten unveraendert. Zurueck kommen dazu bester Lay-Preis und Tiefe fuer geduldPreis.
   async function pruefen(a) {
+    const geduld = a.geduld === true;
+    if (geduld && a.live === true) return { fehler: "Orbit: a patient order is pre-match only" };
     const einsatz = Math.round(Number(a.amount) * 100) / 100, minEff = Number(a.minOdds);
     if (!(einsatz >= MIN_EINSATZ)) return { fehler: "Orbit: stake " + einsatz + " € below the Orbit minimum " + MIN_EINSATZ + " €" };
     if (einsatz > MAX_EINSATZ) return { fehler: "Orbit: stake " + einsatz + " € above " + MAX_EINSATZ + " €" };
@@ -167,20 +204,29 @@
     if (!lauf || lauf.status !== "ACTIVE") return { fehler: "Orbit: selection " + a.selectionId + " is not active" };
     const zeile = bild.rc[a.selectionId], beste = zeile && Array.isArray(zeile.bdatb) ? zeile.bdatb[0] : null, roh = beste ? Number(beste.odds) : 0;
     if (!zeile || zeile.locked === true) return { fehler: "Orbit: outcome not offered (" + a.sel + ")" };
-    if (!(roh > 1)) return { fehler: "Orbit: no back price for " + a.sel };
-    if (roh < grenze - 1e-9) return { fehler: "Orbit back " + roh + " (" + eff(roh) + " after commission) below min " + minEff.toFixed(2), odds: eff(roh) };
-    return { grenze, roh, einsatz };
+    const lb = Array.isArray(zeile.bdatl) ? zeile.bdatl[0] : null, lay = lb && Number(lb.odds) > 1 ? Number(lb.odds) : null;
+    const tiefe = [].concat(Array.isArray(zeile.bdatb) ? zeile.bdatb : [], Array.isArray(zeile.bdatl) ? zeile.bdatl : []).reduce((s, x) => s + (x && Number(x.amount) > 0 ? Number(x.amount) : 0), 0);
+    if (!geduld) {
+      if (!(roh > 1)) return { fehler: "Orbit: no back price for " + a.sel };
+      if (roh < grenze - 1e-9) return { fehler: "Orbit back " + roh + " (" + eff(roh) + " after commission) below min " + minEff.toFixed(2), odds: eff(roh) };
+    }
+    return { grenze, roh: roh > 1 ? roh : null, einsatz, lay, tiefe: Math.round(tiefe) };
   }
 
   async function setzen(a) {
     if (a.armed !== true) return { gesendet: false, status: "blocked", reason: "Orbit: order not armed — nothing sent" };
     const g = await pruefen(a);
     if (g.fehler) return { gesendet: false, status: "blocked", reason: g.fehler + " — nothing sent", odds: g.odds, cur: g.cur };
+    // Preis der Order: sonst die Mindestquote (die Boerse fuellt zu den besten Preisen darueber). 09.12.2026 geduld + stufe „besser“: geduldPreis aus dem
+    // Bild, das eben gelesen wurde; stufe „markt“: die Mindestquote, die Order darf stehen bleiben.
+    const plan = a.geduld === true && a.stufe === "besser" ? geduldPreis(g.roh, g.lay, g.grenze, g.tiefe) : null, preis = plan ? plan.preis : g.grenze;
+    if (!(preis >= g.grenze - 1e-9) || !aufLeiter(preis)) return { gesendet: false, status: "blocked", reason: "Orbit: price " + preis + " not on the ladder — nothing sent" };
     const betUuid = Date.now() + "-" + Math.random().toString(36).slice(2, 7);
     // Seite fest BACK: dieses Script kennt keinen anderen Auftrag. persistenceType LAPSE: was beim Anpfiff nicht gefuellt ist, verfaellt bei Orbit von selbst.
-    const wette = { selectionId: Number(a.selectionId), handicap: 0, price: g.grenze, size: g.einsatz, side: "BACK", betUuid, betType: "EXCHANGE", netPLBetslipEnabled: false, netPLMarketPageEnabled: true,
+    const wette = { selectionId: Number(a.selectionId), handicap: 0, price: preis, size: g.einsatz, side: "BACK", betUuid, betType: "EXCHANGE", netPLBetslipEnabled: false, netPLMarketPageEnabled: true,
       quickStakesEnabled: true, confirmBetsEnabled: false, applicationType: "WEB", mobile: false, isEachWay: false, eachWayData: {}, page: "multi-market", persistenceType: "LAPSE", placedUsingEnterKey: false };
-    const auch = { gesendet: true, grenze: g.grenze, roh: g.roh, einsatz: g.einsatz };
+    const auch = { gesendet: true, grenze: g.grenze, roh: g.roh, einsatz: g.einsatz, preis, lay: g.lay, tiefe: g.tiefe };
+    if (plan) Object.assign(auch, { k: plan.k, schlange: plan.schlange });
     let r;
     try { r = await api("placeBets", { method: "POST", headers: kopf(true), body: JSON.stringify({ [a.marketId]: [wette] }) }, SENDEN_MS); }
     catch (e) { return Object.assign(auch, { unklar: true, grund: "no answer while sending (" + hinweisFehler(e) + ")" }); }
@@ -226,6 +272,24 @@
     if (n.ok && n.roh.length === 0 && !(davor.sizeMatched > 0)) return { ok: true, angenommen, danach: Object.assign(davor, { sizeRemaining: 0, sizeCancelled: davor.sizeRemaining, offerState: "GONE" }) };
     return { ok: false, angenommen, davor, danach: d, grund: "cancel not confirmed (rest " + (d ? d.sizeRemaining : "?") + " €)" };
   }
+  // 09.12.2026: Lage einer geduldigen Order in einem Zug: Stand der eigenen Orders (nur diese Nummern, nur die Felder aus kurz) und das Preisbild
+  // (Status, in-play, Auswahl aktiv, bester Back- und Lay-Preis). Nur lesen. Ein fehlendes Bild ist kein Fehler der Lage: markt bleibt dann null.
+  async function lage(a) {
+    const ids = (Array.isArray(a.offerIds) ? a.offerIds : []).map(String).filter((x) => /^\d{5,15}$/.test(x)).slice(0, 4);
+    if (!ids.length) return { ok: false, grund: "no order numbers" };
+    let r, bild;
+    try { [r, bild] = await Promise.all([lies("currentBets"), bildLesen(a)]); } catch (e) { return { ok: false, grund: "currentBets: " + hinweisFehler(e) }; }
+    if (!r.ok || !Array.isArray(r.j)) return { ok: false, grund: "currentBets HTTP " + r.status };
+    const wetten = r.j.filter((b) => b && String(b.marketId) === String(a.marketId) && ids.indexOf(String(b.offerId)) >= 0).map(kurz);
+    let markt = null;
+    if (bild && !bild.fehler && bild.def) {
+      const d = bild.def, z = bild.rc[String(a.selectionId)], lauf = Array.isArray(d.runners) ? d.runners.find((x) => x && String(x.id != null ? x.id : x.selectionId) === String(a.selectionId)) : null;
+      const b0 = z && Array.isArray(z.bdatb) && z.bdatb[0] ? Number(z.bdatb[0].odds) : 0, l0 = z && Array.isArray(z.bdatl) && z.bdatl[0] ? Number(z.bdatl[0].odds) : 0;
+      markt = { passt: d.marketType === "MATCH_ODDS" && String(d.eventId) === String(a.eventId), status: String(d.status), inPlay: d.inPlay === true,
+        aktiv: !!(lauf && lauf.status === "ACTIVE") && !(z && z.locked === true), back: b0 > 1 ? b0 : null, lay: l0 > 1 ? l0 : null };
+    }
+    return { ok: true, wetten, markt, bildFehler: bild && bild.fehler ? String(bild.fehler).slice(0, 60) : null };
+  }
   async function anmeldung() {
     try { const r = await lies("account/login/status"); return { ok: true, http: r.status, angemeldet: r.ok && r.j === true }; }
     catch (e) { return { ok: false, grund: hinweisFehler(e) }; }
@@ -251,11 +315,13 @@
     if (!/^1\.\d{5,12}$/.test(String(a.marketId || ""))) return Promise.resolve(a.art === "setzen" ? { gesendet: false, status: "blocked", reason: "Orbit: market number unreadable — nothing sent" } : { ok: false, grund: "market number unreadable" });
     if (a.art === "offen" && /^\d{5,15}$/.test(String(a.offerId || ""))) return offen(a);
     if (a.art === "storno" && /^\d{5,15}$/.test(String(a.offerId || ""))) return storno(a);
+    if (a.art === "lage" && /^\d{5,15}$/.test(String(a.eventId || "")) && /^\d{1,12}$/.test(String(a.selectionId || ""))) return lage(a);
     if (a.art !== "setzen") return Promise.resolve({ ok: false, grund: "order type or number unknown" });
+    if (a.geduld != null && !(a.geduld === true && a.live !== true && (a.stufe === "besser" || a.stufe === "markt"))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: patient order unclear (pre-match, stage besser or markt) — nothing sent" });
     if (!/^[A-Za-z0-9_.:-]{6,140}$/.test(String(a.auftragId == null ? "" : a.auftragId))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: order number missing — nothing sent" });
     if (!/^\d{5,15}$/.test(String(a.eventId || "")) || !/^\d{1,12}$/.test(String(a.selectionId || ""))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: game or selection number unreadable — nothing sent" });
     if (!(a.sport == null || a.sport === "fb" || Object.prototype.hasOwnProperty.call(ZWEIWEG, String(a.sport)))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: sport " + String(a.sport).slice(0, 12) + " unknown in this page script — nothing sent" });
     return einmal(a);
   }
-  window.__engineOrbit = { kern: KERN, auftrag };
+  window.__engineOrbit = { kern: KERN, auftrag, geduldPreis };   // geduldPreis: reine Rechnung ohne Netz (fuer die Tests)
 })();
