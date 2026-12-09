@@ -245,8 +245,12 @@ async function fetchConfig(b) {
 
 // ---- Dedup-Lock (Truth-Table wie beim Operator) --------------------------------------------------
 async function lockState() { return (await store.get("engineFired", {})) || {}; }
-async function lockSet(id, state, extra) { const f = await lockState(); f[id] = Object.assign({ ts: Date.now(), state }, extra || {}); await store.set("engineFired", f); }
-async function lockRelease(id, reason) { const f = await lockState(); if (f[id]) { delete f[id]; await store.set("engineFired", f); await log("lock released for " + id + " (" + reason + ")"); } }
+// 09.12.2026: Eine geduldige Orbit-Order meldet ihr Ergebnis, waehrend der Takt schon weitere Vorschlaege sperrt. Lesen-aendern-schreiben der Sperren
+// darf sich nie ueberschneiden (sonst ginge eine Sperre still verloren und derselbe Vorschlag liefe zweimal): beide reihen sich in eine Kette.
+let _sperrKette = Promise.resolve();
+function sperrSchritt(f) { const lauf = _sperrKette.then(f); _sperrKette = lauf.catch(() => {}); return lauf; }
+async function lockSet(id, state, extra) { await sperrSchritt(async () => { const f = await lockState(); f[id] = Object.assign({ ts: Date.now(), state }, extra || {}); await store.set("engineFired", f); }); }
+async function lockRelease(id, reason) { const weg = await sperrSchritt(async () => { const f = await lockState(); if (!f[id]) return false; delete f[id]; await store.set("engineFired", f); return true; }); if (weg) await log("lock released for " + id + " (" + reason + ")"); }
 
 // ---- Status/Receipts nach oben --------------------------------------------------------------------
 let _lastStPush = 0;
@@ -282,6 +286,8 @@ async function pushStatus(b, cfgState, force) {
 
 // ---- Haupt-Tick ------------------------------------------------------------------------------------
 let _busy = false;
+const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, venue } eines langen Auftrags, der nebenher laeuft (geduldige Orbit-Order)
+const LANGE_MAX = 3;
 const _retryAt = {};                 // proposalId -> fruehester naechster Versuch (ms)
 const _rejected = {};                // proposalId -> schon einmal als ungueltig gemeldet
 const RETRY_COOLDOWN_MS = 45000;
@@ -344,6 +350,10 @@ async function kontoLesenAlle(b, loc, sofort) {
 // danach doch angenommen). Adapter mit nachlesen(ctx) liefern [{ proposalId, res }]; eine Quittung, die noch uncertain ist, wird an Ort und Stelle
 // berichtigt und geht mit dem nächsten Status nach oben (die Bridge zieht placed vor uncertain vor). Höchstens einmal je Minute, nur angehakte Bücher.
 const NACHLESEN_TAKT_MS = 60000;
+// 09.12.2026: Quittungen und Pausen je Buch schreiben jetzt auch Auftraege, die nebenher laufen (geduldige Orbit-Order). Jedes Lesen-aendern-schreiben
+// dieser Listen reiht sich hier ein, sonst ueberschriebe einer den anderen und eine Quittung ginge still verloren. Im Schritt selbst nur store.get/set.
+let _schreibKette = Promise.resolve();
+function nacheinander(f) { const lauf = _schreibKette.then(f); _schreibKette = lauf.catch(() => {}); return lauf; }
 let _nachLauf = false, _nachTs = 0;
 async function nachlesenAlle(b, loc) {
   if (_nachLauf || Date.now() - _nachTs < NACHLESEN_TAKT_MS) return;
@@ -353,26 +363,36 @@ async function nachlesenAlle(b, loc) {
     for (const k of (loc.books || [])) {
       const ad = ADAPTERS[k];
       if (!ad || typeof ad.nachlesen !== "function") continue;
-      try { const r = await ad.nachlesen(Object.assign({}, ctx, { venue: k })); if (Array.isArray(r)) korr.push(...r); } catch (_) {}
+      try { const r = await ad.nachlesen(Object.assign({}, ctx, { venue: k })); if (Array.isArray(r)) korr.push(...r.map((x) => Object.assign({ venue: k }, x))); } catch (_) {}
     }
     if (!korr.length) return;
-    // Lesen, ändern, schreiben ohne await dazwischen: der Haupt-Takt hängt in derselben Liste Quittungen an.
-    const hist = (await store.get("engineReceipts", [])) || [], neu = [];
-    for (const kk of korr) {
-      const r = kk && hist.find((x) => x && x.proposalId === kk.proposalId && x.status === "uncertain");
-      if (!r) continue;
-      const aenderung = CORE.nachgelesen(r, kk.res, Date.now());
-      if (!aenderung.status) continue;
-      const vorher = r.stakeEur;
-      Object.assign(r, aenderung);
-      neu.push({ r, vorher });
-    }
+    const neu = await nacheinander(async () => {
+      const hist = (await store.get("engineReceipts", [])) || [], aus = [];
+      for (const kk of korr) {
+        if (!kk || !kk.proposalId) continue;
+        // 09.12.2026: Eine verwaiste geduldige Order (der Worker brach mitten im Warten ab) hat noch keine Quittung: sie wird hier angelegt.
+        if (kk.vorschlag && String(kk.vorschlag.proposalId) === String(kk.proposalId) && !hist.some((x) => x && x.proposalId === kk.proposalId)) {
+          const q = CORE.buildReceipt(Object.assign({}, kk.vorschlag, { book: kk.vorschlag.book || kk.venue }), kk.res, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: CORE.receiptStatus(kk.res, false), stakeEur: Number(kk.wunsch) > 0 ? Number(kk.wunsch) : null, latencyMs: null, threw: false });
+          hist.push(q); aus.push({ r: q, vorher: null });
+          continue;
+        }
+        const r = hist.find((x) => x && x.proposalId === kk.proposalId && x.status === "uncertain");
+        if (!r) continue;
+        const aenderung = CORE.nachgelesen(r, kk.res, Date.now());
+        if (!aenderung.status) continue;
+        const vorher = r.stakeEur;
+        Object.assign(r, aenderung);
+        aus.push({ r, vorher });
+      }
+      if (aus.length) { while (hist.length > 300) hist.shift(); await store.set("engineReceipts", hist); }
+      return aus;
+    });
     if (!neu.length) return;
-    await store.set("engineReceipts", hist);
     for (const { r, vorher } of neu) {
       if (r.status === "failed") await lockRelease(r.proposalId, "read again: failed");
       else await lockSet(r.proposalId, r.status, { book: r.book, eventId: String(r.bookEventId || ""), stake: r.stakeEur });
-      await log(`read again: ${r.mkt} ${r.sel} @ ${r.book} · ticket ${r.ticket || "?"} · was uncertain (${vorher} €) → ${r.status}${r.status === "placed" ? " " + r.stakeEur + " €" + (r.fillOdds ? " @ " + r.fillOdds : "") : ""}`);
+      if (vorher === null) await log(`read again after a restart: ${r.mkt} ${r.sel} @ ${r.book} · ticket ${r.ticket || "?"} · ${r.status}${r.stakeEur != null ? " " + r.stakeEur + " €" : ""}${r.fillOdds ? " @ " + r.fillOdds : ""}${r.reason ? " · " + r.reason : ""}`);
+      else await log(`read again: ${r.mkt} ${r.sel} @ ${r.book} · ticket ${r.ticket || "?"} · was uncertain (${vorher} €) → ${r.status}${r.status === "placed" ? " " + r.stakeEur + " €" + (r.fillOdds ? " @ " + r.fillOdds : "") : ""}`);
     }
     statusNebenbei(b, true);
   } finally { _nachLauf = false; }
@@ -393,12 +413,15 @@ let _meldung = "", _meldungTs = 0;
 async function einmalMelden(text) { if (text === _meldung && Date.now() - _meldungTs < 60000) return; _meldung = text; _meldungTs = Date.now(); await log(text); }
 // Abgelaufen, bevor der Agent ihn gesehen hat: Der Betreiber erfährt es jetzt per Quittung. Sonst bliebe bei ihm alles gebucht und die Auswahl 36 h gesperrt, obwohl nie gesetzt wurde.
 async function abgelaufenMelden(b, p, grund) {
-  const hist = (await store.get("engineReceipts", [])) || [];
-  if (hist.some((r) => r && r.proposalId === p.proposalId)) return;
-  hist.push(CORE.buildReceipt(p, { reason: "not picked up in time: " + grund }, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: "failed", stakeEur: null, latencyMs: 0, threw: false }));
-  while (hist.length > 300) hist.shift();
-  await store.set("engineReceipts", hist);
-  statusNebenbei(b, true);
+  const dazu = await nacheinander(async () => {
+    const hist = (await store.get("engineReceipts", [])) || [];
+    if (hist.some((r) => r && r.proposalId === p.proposalId)) return false;
+    hist.push(CORE.buildReceipt(p, { reason: "not picked up in time: " + grund }, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: "failed", stakeEur: null, latencyMs: 0, threw: false }));
+    while (hist.length > 300) hist.shift();
+    await store.set("engineReceipts", hist);
+    return true;
+  });
+  if (dazu) statusNebenbei(b, true);
 }
 async function tick() {
   if (_busy) return; _busy = true;
@@ -485,14 +508,22 @@ async function tick() {
       // zweite Prüfung der Wahl im Konto (signiert in den Vorgaben), dann die Grenzen, die nur auf diesem Rechner stehen.
       const wahl = CORE.wahlPruefen(p, cfg.wahl, stake);
       if (wahl.fehler) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("refused " + p.proposalId + ": " + wahl.fehler); } continue; }
-      const grenze = CORE.eigeneGrenze(wahl.stake, await store.get("engineLimits", null), CORE.heuteGesetzt((await store.get("engineReceipts", [])) || [], now));
+      // 09.12.2026: Orders, die nebenher laufen (lang), haben noch keine Quittung — ihr Einsatz zaehlt fuer das eigene Tageslimit schon mit.
+      const imLauf = Object.keys(_lange).reduce((s, k) => s + (Number(_lange[k] && _lange[k].stake) || 0), 0);
+      const grenze = CORE.eigeneGrenze(wahl.stake, await store.get("engineLimits", null), CORE.heuteGesetzt((await store.get("engineReceipts", [])) || [], now) + imLauf);
       if (grenze.fehler) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("refused " + p.proposalId + ": " + grenze.fehler); } continue; }
       stake = grenze.stake;
       // Pause je Buch aus dem Konto. Der Vorschlag bleibt liegen und kommt im nächsten Takt wieder; gesetzt wird er nur, solange er gilt, und nur über seiner Mindestquote.
       const versuche = (await store.get("engineLetzterVersuch", {})) || {};
       const pauseRest = CORE.pauseRest(p, cfg.wahl, versuche[venue], Date.now());
       if (pauseRest > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": pause at " + venue + ", " + Math.ceil(pauseRest / 1000) + " s left"); } continue; }
+      // 09.12.2026: Die Pause laeuft ab dem ENDE des Versuchs. Eine geduldige Order an diesem Buch, die noch laeuft, ist nicht zu Ende: mit Pause wartet der Vorschlag.
+      if (Object.keys(_lange).some((k) => _lange[k] && _lange[k].venue === venue) && CORE.pauseRest(p, cfg.wahl, Date.now(), Date.now()) > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": patient order at " + venue + " still running (pause after it)"); } continue; }
 
+      // 09.12.2026: Ein langer Auftrag (Orbit vor dem Anpfiff: die Order steht bis zu ~3 min und wartet auf einen besseren Preis) laeuft nebenher, die
+      // anderen Buecher warten nicht darauf. Hoechstens LANGE_MAX zugleich; darueber bleibt der Vorschlag liegen und kommt im naechsten Takt wieder.
+      const lang = typeof adapter.lange === "function" && adapter.lange(p) === true;
+      if (lang && Object.keys(_lange).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + Object.keys(_lange).length + " patient orders running"); } continue; }
       // 31.10.2026: Laufen zwei Kopien dieses Agents, setzt nur die erste (bridge.js /api/claim). Ohne Antwort wird nicht gesetzt: Der Vorschlag kommt beim nächsten Takt wieder.
       const anspruch = await bridgeAnspruch(b, p.proposalId);
       if (!anspruch.ok) {
@@ -501,31 +532,46 @@ async function tick() {
       }
       await lockSet(p.proposalId, "fired", { book: venue, eventId: String(p.bookRef.eventId), stake });
       const versuchVorher = versuche[venue];
-      versuche[venue] = Date.now(); await store.set("engineLetzterVersuch", versuche);   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
-      const t0 = Date.now();
-      let res = null, threw = false;
-      // Venue EXPLIZIT mitgeben: mystake/jackbit teilen sich ein Modul, dessen interne _brand-Variable
-      // sonst dauerhaft "mystake" bleibt — jede Jackbit-Platzierung lief auf mystake.com (Fund 30.07.).
-      try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue })); }
-      catch (e) { threw = true; res = { reason: String((e && e.message) || e) }; await log("exception while placing (stays locked): " + res.reason); }
-
-      const status = CORE.receiptStatus(res, threw);
-      // Die Pause läuft ab dem Ende des Versuchs. „blocked“ hat das Buch nicht erreicht und zählt nicht, außer der Adapter hat dafür die Seite geöffnet (res.seite).
-      if (status !== "blocked" || (res && res.seite === true)) versuche[venue] = Date.now(); else if (versuchVorher != null) versuche[venue] = versuchVorher; else delete versuche[venue];
-      await store.set("engineLetzterVersuch", versuche);
-      _retryAt[p.proposalId] = Date.now() + RETRY_COOLDOWN_MS;   // egal wie es ausging: nicht sofort wieder
-      // 01.11.2026: res.endgueltig: Das Buch hat abgelehnt, ein neuer Versuch mit demselben Vorschlag brächte nur den nächsten Seitenwechsel.
-      if ((status === "blocked" || status === "failed") && !(res && res.endgueltig === true)) await lockRelease(p.proposalId, status);
-      else await lockSet(p.proposalId, status, { book: venue, eventId: String(p.bookRef.eventId), stake });
-
-      const receipt = CORE.buildReceipt(p, res, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status, stakeEur: stake, latencyMs: Date.now() - t0, threw });
-      const hist = (await store.get("engineReceipts", [])) || [];
-      hist.push(receipt); while (hist.length > 300) hist.shift();
-      await store.set("engineReceipts", hist);
-      await log(`${status}: ${p.mkt}${p.line != null ? " " + p.line : ""} ${p.sel} @ ${p.book} · ${receipt.stakeEur != null ? receipt.stakeEur : stake} €${receipt.partial ? " statt " + receipt.wantStake + " €" : ""} (Floor ${p.minOdds})` + (receipt.fillOdds ? ` · Fill ${receipt.fillOdds}` : "") + (receipt.reason ? ` · ${receipt.reason}` : ""));
-      statusNebenbei(b, true);                              // Ergebnis sofort nach oben melden
+      await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
+      if (lang) {
+        _lange[p.proposalId] = { ts: Date.now(), stake, venue };
+        await log("patient order at " + venue + " runs alongside: " + p.proposalId);
+        setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { delete _lange[p.proposalId]; });
+      } else await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher);
     }
   } finally { _busy = false; }
+}
+
+// Setzen und melden: Pause je Buch, Sperre, Quittung, Protokoll. 09.12.2026 aus tick() herausgezogen, damit ein langer Auftrag (siehe lang) denselben
+// Weg nebenher nehmen kann; der Ablauf ist unveraendert. Listen nur ueber nacheinander(), Sperren ueber lockSet/lockRelease (beide gereiht).
+async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher) {
+  const t0 = Date.now();
+  let res = null, threw = false;
+  // Venue EXPLIZIT mitgeben: mystake/jackbit teilen sich ein Modul, dessen interne _brand-Variable
+  // sonst dauerhaft "mystake" bleibt — jede Jackbit-Platzierung lief auf mystake.com (Fund 30.07.).
+  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue })); }
+  catch (e) { threw = true; res = { reason: String((e && e.message) || e) }; await log("exception while placing (stays locked): " + res.reason); }
+
+  const status = CORE.receiptStatus(res, threw);
+  // Die Pause läuft ab dem Ende des Versuchs. „blocked“ hat das Buch nicht erreicht und zählt nicht, außer der Adapter hat dafür die Seite geöffnet (res.seite).
+  await nacheinander(async () => {
+    const versuche = (await store.get("engineLetzterVersuch", {})) || {};
+    if (status !== "blocked" || (res && res.seite === true)) versuche[venue] = Date.now(); else if (versuchVorher != null) versuche[venue] = versuchVorher; else delete versuche[venue];
+    await store.set("engineLetzterVersuch", versuche);
+  });
+  _retryAt[p.proposalId] = Date.now() + RETRY_COOLDOWN_MS;   // egal wie es ausging: nicht sofort wieder
+  // 01.11.2026: res.endgueltig: Das Buch hat abgelehnt, ein neuer Versuch mit demselben Vorschlag brächte nur den nächsten Seitenwechsel.
+  if ((status === "blocked" || status === "failed") && !(res && res.endgueltig === true)) await lockRelease(p.proposalId, status);
+  else await lockSet(p.proposalId, status, { book: venue, eventId: String(p.bookRef.eventId), stake });
+
+  const receipt = CORE.buildReceipt(p, res, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status, stakeEur: stake, latencyMs: Date.now() - t0, threw });
+  await nacheinander(async () => {
+    const hist = (await store.get("engineReceipts", [])) || [];
+    hist.push(receipt); while (hist.length > 300) hist.shift();
+    await store.set("engineReceipts", hist);
+  });
+  await log(`${status}: ${p.mkt}${p.line != null ? " " + p.line : ""} ${p.sel} @ ${p.book} · ${receipt.stakeEur != null ? receipt.stakeEur : stake} €${receipt.partial ? " statt " + receipt.wantStake + " €" : ""} (Floor ${p.minOdds})` + (receipt.fillOdds ? ` · Fill ${receipt.fillOdds}` : "") + (receipt.reason ? ` · ${receipt.reason}` : ""));
+  statusNebenbei(b, true);                              // Ergebnis sofort nach oben melden
 }
 
 // ---- Bet-Log des Betreibers (kommt fertig gesettlet vom Operator) --------------------------------------
