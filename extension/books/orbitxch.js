@@ -8,6 +8,7 @@
 // — Basketball Drops auch bei Orbit): dazu Basketball (sport basket), Sieger ueber das
 // ganze Spiel = Orbits „Match Odds“ mit genau zwei Laeufern Heim / Gast (inklusive Verlaengerung, wie die Pinnacle-Moneyline), nur home / away,
 // nur vor dem Anpfiff. Das Seiten-Script (orbit-back-2) prueft Sportart und Laeufer des Markts selbst; eine aeltere Fassung im Tab wird ersetzt.
+// 1.2.91 (08.12.2026): Basketball und die weiteren 2-Weg-Sportarten auch LIVE (siehe vorschlagLesen); Seiten-Script unveraendert orbit-back-3.
 //
 // AUSWAHL: bookRef.outcomeId = "<Markt>:<Auswahl>", z. B. "1.263704802:2426" (Orbits Nummern, Buch-Sicht, aus dem Edge-Dienst des Operators);
 // bookRef.eventId = Orbits Spiel-Nummer. p.sel (home/draw/away) ist Buch-Sicht wie bei Interwetten (bettorBuchSel): der Tab prueft, dass die
@@ -18,11 +19,13 @@
 // NACHLESEN (04.11.2026): Storno nicht bestaetigt = bis 20 s weiter lesen; bleibt es unsicher, liest der Status-Takt bis 3 h nach und berichtigt die Quittung.
 // AUFTRAGS-NUMMER: fest je Vorschlag (aus proposalId) und VOR dem Senden auf Platte. Die Engine gibt die Sperre nach failed frei und ruft nach
 // 45 s erneut: ein Vorschlag, der einmal gesendet wurde, sendet nie wieder und bekommt das erste Ergebnis zurueck. blocked verbraucht die Nummer nicht.
+// 1.2.92 (09.12.2026): VOR DEM ANPFIFF GEDULDIG (Abschnitt GEDULD unten, Seiten-Script orbit-back-4). Live und bei weniger als 20 s Restzeit des
+// Vorschlags bleibt der Ablauf oben unveraendert.
 "use strict";
 
 const ORIGIN = "https://orbitxch.com", ORIGIN_WWW = "https://www.orbitxch.com";
 const TAB_MUSTER = [ORIGIN + "/*", ORIGIN_WWW + "/*"];
-const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-3";    // KERN wie im Script (1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten)
+const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-4";    // KERN wie im Script (1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
 const PROVISION = 0.03;                                                // Orbit: 3 % auf den Netto-Gewinn (wie ORBIT_PROVISION im Operator)
 const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit minBetSize 7 €; 200 € = Grenze des Auftragswegs beim Operator
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
@@ -30,14 +33,26 @@ const PING_MS = 5000, OFFEN_MS = 12000, STORNO_MS = 30000, SETZEN_MS = 40000, PR
 // 04.11.2026: Nachlesen. Storno nicht bestaetigt: noch hoechstens 20 s alle 2 s lesen; danach liest der Status-Takt (nachlesen unten) bis 3 h nach dem Senden.
 const NACHLESEN_MS = 20000, NACHLESEN_TAKT_MS = 2000, SPAETER_BIS_MS = 3 * 3600e3, KORREKTUR_GILT_MS = 24 * 3600e3;
 const MERKER = "orbitAuftraege", MERKER_MAX = 300, MERKER_TAGE_MS = 7 * 24 * 3600e3;
+// 09.12.2026 GEDULD (Abschnitt unten): ab 20 s Restzeit; Lage alle 5 s; 60 % der Zeit (hoechstens 2 min) zum besseren Preis; Schluss 8 s vor dem Ablauf
+// des Vorschlags und 1 min vor dem Anpfiff; 2 Stufen Fall = Schluss; 3 unlesbare Lagen in Folge = Schluss; eine verwaiste Order 15 s nach ihrem Ende aufraeumen.
+const GEDULD_MIN_MS = 20000, GEDULD_TAKT_MS = 5000, GEDULD_BESSER_ANTEIL = 0.6, GEDULD_BESSER_MAX_MS = 120000;
+const GEDULD_RESERVE_MS = 8000, VOR_ANPFIFF_MS = 60000, FALL_STUFEN = 2, LAGE_FEHLER_MAX = 3, WAISE_NACH_MS = 15000;
+const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];   // Orbits Preisleiter (wie im Seiten-Script)
 
 export const id = "orbitxch";
-export const sports = { fb: true, basket: true, tennis: true, icehockey: true, volleyball: true, amfootball: true, baseball: true };   // 1.2.88: Basketball, 1.2.89: die weiteren 2-Weg-Drop-Sportarten (nur vor dem Anpfiff, siehe vorschlagLesen); Handball fuehrt Orbit nicht
+export const sports = { fb: true, basket: true, tennis: true, icehockey: true, volleyball: true, amfootball: true, baseball: true };   // 1.2.88: Basketball, 1.2.89: die weiteren 2-Weg-Drop-Sportarten, 1.2.91: alle auch live (siehe vorschlagLesen); Handball fuehrt Orbit nicht
 export const hosts = { orbit: { origin: ORIGIN, www: ORIGIN_WWW } };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const r2 = (x) => Math.round((Number(x) || 0) * 100) / 100;
 const effektiv = (roh, nk) => (roh > 1 ? Math.round((1 + (roh - 1) * (1 - PROVISION)) * (nk || 1000)) / (nk || 1000) : null);
+// n Stufen unter p auf Orbits Leiter (p liegt auf der Leiter; die Stufe darunter gehoert zu dem Band, in dem p liegt: unter 2,00 kommt 1,99, unter 2,02 kommt 2,00).
+function stufenAb(p, n) {
+  let x = Number(p);
+  for (let i = 0; i < n && x > 1.01; i++) { let st = 10; for (const [bis, s] of LEITER) if (x <= bis + 1e-9) { st = s; break; } x = Math.round((x - st) * 100) / 100; }
+  return x;
+}
+const uhrzeit = (ts) => new Date(ts).toISOString().slice(11, 19);
 function tabsQuery(q) { return new Promise((rs) => { try { chrome.tabs.query(q, (t) => rs(t || [])); } catch (_) { rs([]); } }); }
 function tabCreate(props) { return new Promise((rs) => { try { chrome.tabs.create(props, (t) => rs(t)); } catch (_) { rs(null); } }); }
 function tabGet(tabId) { return new Promise((rs) => { try { chrome.tabs.get(tabId, (x) => rs(chrome.runtime.lastError ? null : x)); } catch (_) { rs(null); } }); }
@@ -147,8 +162,10 @@ function vorschlagLesen(p, stakeEur) {
   const nein = (fehler) => ({ fehler });
   const feed = (p.sport == null || p.sport === "") ? "fb" : String(p.sport);
   if (!sports[feed]) return nein("Orbit: sport " + feed + " is not connected (football, basketball, tennis, ice hockey, volleyball, American football, baseball)");
+  // – „Überall ist am besten!“): alle
+  // 2-Weg-Sportarten auch live. Das Seiten-Script (orbit-back-3) prueft die Phase selbst und unabhaengig von der Sportart: live nur, wenn Orbits
+  // Preisbild inPlay meldet, Markt OPEN, Laeufer ACTIVE; gewartet wird wie im Fussball (betDelay + 2,5 s, hoechstens 15 s).
   const live = p.live === true || !!(p.eventIdentity && p.eventIdentity.live === true);
-  if (feed !== "fb" && live) return nein(feed === "basket" ? "Orbit: basketball is connected before tip-off only" : "Orbit: " + feed + " is connected before the start only");
   if ((p.mkt || "ml") !== "ml") return nein("Orbit: market " + String(p.mkt) + " is not connected (match winner only)");
   if ((p.scope || "match") !== "match") return nein("Orbit: scope " + String(p.scope) + " is not connected (whole match only)");
   if (p.line != null || p.legs != null) return nein("Orbit: lines and parlays are not connected");
@@ -166,6 +183,198 @@ function vorschlagLesen(p, stakeEur) {
   return { eventId, marketId: m[1], selectionId: m[2], sel: p.sel, sport: feed, einsatz, minOdds: Number(p.minOdds), live };
 }
 
+// Eine Order lesen (nur diese Nummer). { lesbar, anzahl, wette } — wette nur, wenn genau eine Zeile.
+async function wetteLesen(tabId, marketId, ticket) {
+  const o = await imTab(tabId, { art: "offen", marketId, offerId: ticket }, OFFEN_MS);
+  if (!o || !o.ok || !Array.isArray(o.wetten)) return { lesbar: false, grund: (o && (o.grund || o.error)) || "empty" };
+  const z = o.wetten.filter((x) => x && String(x.offerId) === String(ticket));
+  return { lesbar: true, anzahl: z.length, wette: z.length === 1 ? z[0] : null };
+}
+// Rest einer Order stornieren und den Stand danach bestimmen. Nie ein zweiter Storno. Rueckgabe { bestaetigt, stand, s, nachgelesen }.
+// (09.12.2026 aus setzenEinmal herausgezogen, damit die geduldige Order genau denselben Weg nimmt; Ablauf unveraendert.)
+async function restWeg(tabId, v, ticket, wt, ctx) {
+  const lies = () => wetteLesen(tabId, v.marketId, ticket);
+  const s = await imTab(tabId, { art: "storno", marketId: v.marketId, offerId: ticket }, STORNO_MS);
+  let bestaetigt = !!(s && s.ok === true), stand = (s && s.danach) || (s && s.davor) || wt, nachgelesen = false;
+  // Storno angenommen, Rest aber noch im Buch: nur noch einmal LESEN, kein zweiter Storno. In orbit-auftraege.ndjson zeigte das Lesen nach 1,2 s
+  // bei 30 von 170 BACK-Stornos noch PLACED; zwei spaetere Lesungen (58 s) zeigten CANCELLED.
+  if (!bestaetigt && s && s.angenommen === true) {
+    for (let i = 0; !bestaetigt && i < 3; i++) {
+      await sleep(2000);
+      const n = await lies();
+      if (n.wette) { stand = n.wette; bestaetigt = !(Number(n.wette.sizeRemaining) > 0); }
+      else if (n.lesbar && !n.anzahl && !(Number(stand.sizeMatched) > 0)) { stand = Object.assign({}, stand, { sizeRemaining: 0, offerState: "GONE" }); bestaetigt = true; }
+    }
+  }
+  // Pohang–Gamba, Unentschieden live: Orbit lehnte den Storno ab (HTTP 400), gemeldet
+  // wurden 0,27 statt 10 €, der Rest wurde danach doch angenommen. Darum weiter LESEN, kein zweiter Storno, bis kein Rest mehr im Buch steht
+  // (angenommen, gestrichen oder verfallen). Fehlt die Zeile, wird nichts geraten. Bleibt der Rest, liest der Status-Takt spaeter nach.
+  if (!bestaetigt) {
+    ctx.log(`orbitxch: Storno nicht bestaetigt · Order ${ticket} · lese bis ${NACHLESEN_MS / 1000} s nach`);
+    for (let i = 0; i < NACHLESEN_MS / NACHLESEN_TAKT_MS && Number(stand.sizeRemaining) > 0; i++) {
+      await sleep(NACHLESEN_TAKT_MS);
+      const n = await lies();
+      if (n.wette) stand = n.wette;
+      else if (n.lesbar && !n.anzahl) break;
+    }
+    bestaetigt = !(Number(stand.sizeRemaining) > 0) && String(stand.offerId) === String(ticket) && String(stand.side) === "BACK" && String(stand.selectionId) === v.selectionId;
+    nachgelesen = bestaetigt;
+  }
+  return { bestaetigt, stand, s, nachgelesen };
+}
+
+// ---- 09.12.2026 GEDULD vor dem Anpfiff ---------------------------------------------------------------------------------------------------------
+// Betreiber: „Man muss die Order einstellen und dann mal ein paar Minuten warten, logischerweise canceln, wenn die Quote wieder fallen sollte. Aber man kann
+// da mehr probieren Orders zu einem höheren Preis angenommen zu bekommen … ICH würde manuell niemals nur den angezeigten Preis einstellen, nicht mal bei
+// hoher Liqui.“ — „Baue mal einfach das was du denkst was uns mehr Wetten ermöglicht und eventuell bessere Quoten bei Orbit, auch wenn mal was nicht
+// angenommen wird.“ — „Smart und Endstand bitte.“
+// Befund 30.11.–09.12. (Protokolle der Agents): 135 Absagen „below min“ (Median 3 % unter der Mindestquote, 53 innerhalb 2 %), 57 Orders ohne Fuellung
+// in 4 s. Die Geduld des Arb-Hedges (gleiche Rechnung, Lay-Seite) brachte im Median +0,83 % gegen den Markt.
+// NUR vor dem Anpfiff und nur, wenn der Vorschlag noch mindestens 20 s gilt (Ende = 8 s vor seinem Ablauf, spaetestens 1 min vor dem Anpfiff).
+// Ein Vorschlag lebt nur so lange, wie die Fair-Quote des Betreibers als frisch gilt: laenger steht keine Order.
+//   1. Order zum besseren Preis (Seiten-Script geduldPreis: Markt + 5/3/2 % nach Tiefe, vorne in der Schlange, nie unter der Mindestquote). Liegt der
+//      Markt unter der Mindestquote, steht sie zur Mindestquote und wartet (vorher: Absage). Stufe 1 dauert 60 % der Zeit, hoechstens 2 min.
+//   2. Danach: Rest bestaetigt stornieren, dann den Rest als zweite Order zur Mindestquote. Liegt der Markt darueber, fuellt die Boerse sofort zum
+//      Markt (wie bisher); sonst steht sie zur Mindestquote bis zum Ende. Steht Order 1 schon zur Mindestquote, bleibt sie einfach stehen. Ist der
+//      Rest kleiner als Orbits Mindesteinsatz, bleibt Order 1 zu ihrem Preis stehen.
+//   3. Alle 5 s Lage (Stand + Preisbild). Schluss: alles gematcht; Markt nicht OPEN, in-play, Auswahl nicht aktiv. QUOTE FAELLT: In Stufe 1 faellt der
+//      Back-Preis unter den hoechsten Stand ueber der Mindestquote → liegt er noch darueber, sofort Stufe 2 (sichern), sonst Schluss (falls der Markt
+//      zu Beginn ueber der Mindestquote lag). Immer Schluss, wenn er 2 Stufen unter den Stand beim Beginn der Stufe faellt.
+//   4. Schluss: alle Reste stornieren (derselbe Weg wie oben). Ergebnis: gematchte Summe, effektiver Schnitt; nichts gematcht = failed (keine Wette).
+// Nie zwei Orders zugleich mit Rest im Buch: die zweite geht erst raus, wenn der Rest der ersten bestaetigt weg ist. Nummern und Ende stehen sofort
+// auf Platte (Merker „laeuft“). Bricht der Worker mitten im Warten ab, storniert nachlesen() die Reste 15 s nach dem Ende und meldet das Ergebnis.
+function geduldBis(p, jetzt) {
+  if (!p || p.live === true || (p.eventIdentity && p.eventIdentity.live === true)) return 0;
+  const ts = Number(p.tsCreated), ttl = Number(p.ttlMs), start = Number(p.startsTs);
+  if (!(ts > 0) || !(ttl > 0)) return 0;
+  const bis = Math.min(ts + ttl - GEDULD_RESERVE_MS, start > 0 ? start - VOR_ANPFIFF_MS : Infinity);
+  return bis - jetzt >= GEDULD_MIN_MS ? bis : 0;
+}
+// Die Engine laesst einen langen Auftrag nebenher laufen (engine-sw.js), damit die anderen Buecher nicht warten.
+export function lange(p) { return geduldBis(p, Date.now()) > 0; }
+function vorschlagKurz(p) {   // fuer die Quittung einer verwaisten Order: nur, was buildReceipt liest
+  return { proposalId: String(p.proposalId), book: p.book, sport: p.sport, mkt: p.mkt, scope: p.scope || "match", sel: p.sel, line: p.line != null ? p.line : null, minOdds: p.minOdds, bookRef: { eventId: p.bookRef && p.bookRef.eventId != null ? String(p.bookRef.eventId) : null } };
+}
+async function merkeLauf(ctx, nr, lauf) { try { await merkerAendern(ctx, (m) => { m[nr] = { stand: "laeuft", ts: (m[nr] && m[nr].ts) || Date.now(), lauf }; }); } catch (_) { ctx.log("orbitxch: laufende Order nicht gespeichert"); } }
+function uebernehmen(o, wetten, v) {
+  const z = (wetten || []).filter((x) => x && String(x.offerId) === o.ticket);
+  if (z.length !== 1) return;
+  const w = z[0];
+  if (String(w.side) !== "BACK" || String(w.selectionId) !== v.selectionId) { o.fremd = true; return; }
+  o.zeile = w; o.gelesen = true; o.m = r2(w.sizeMatched); o.r = r2(w.sizeRemaining); o.avg = Number(w.averagePrice) > 1 ? Number(w.averagePrice) : null; o.cur = fremdWaehrung(w);
+}
+const summeGematcht = (orders) => r2(orders.reduce((s, o) => s + (Number(o.m) || 0), 0));
+const pct = (x) => (Number(x) > 0 ? Math.round(x * 1000) / 10 + " %" : "—");
+
+async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
+  const t0 = Date.now(), grenze = Number(a1.grenze), B0 = Number(a1.roh) > 1 ? Number(a1.roh) : null;
+  const neu = (a, stufe, wunsch) => ({ ticket: String(a.offerId), preis: Number(a.preis) || grenze, stufe, wunsch, m: 0, r: wunsch, avg: null, gelesen: false, fertig: false });
+  const orders = [neu(a1, Number(a1.preis) > grenze + 1e-9 ? "besser" : "markt", v.einsatz)], o1 = orders[0];   // Stufe nach dem Preis: zur Mindestquote = „markt“
+  const lauf = { pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, tickets: [o1.ticket], wunsch: v.einsatz, grenze, bis, vorschlag: vorschlagKurz(p) };
+  await merkeLauf(ctx, nr, lauf);
+  ctx.log(`orbitxch: geduldig · Order ${o1.ticket} · BACK ${v.einsatz} € @ ${o1.preis} roh (Markt ${B0 || "—"} · Lay ${a1.lay || "—"} · Tiefe ${a1.tiefe != null ? a1.tiefe : "?"} € · k ${pct(a1.k)}${a1.schlange ? " · Schlange" : ""}) · Mindestquote ${grenze} roh · steht bis ${uhrzeit(bis)} UTC`);
+  let stufe = o1.preis > grenze + 1e-9 ? "besser" : "markt", wechsel = t0 + Math.min(GEDULD_BESSER_MAX_MS, (bis - t0) * GEDULD_BESSER_ANTEIL);
+  let Bref = B0, Bhoch = B0 && B0 >= grenze - 1e-9 ? B0 : null, fehler = 0, ende = "", unsicher = "", ohneNachlesen = false, erstes = true;
+  const senden1 = (stufeX, betrag, auftragId) => imTab(tabId, { art: "setzen", auftragId, armed: true, sport: v.sport, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: false, amount: betrag, minOdds: v.minOdds, geduld: true, stufe: stufeX }, SETZEN_MS);
+  // Der Tab setzt immer nur einen Auftrag zugleich; laeuft dort gerade ein anderer (nichts gesendet), bis zu dreimal kurz warten.
+  const senden = async (stufeX, betrag, auftragId) => {
+    let r = await senden1(stufeX, betrag, auftragId);
+    for (let i = 0; i < 3 && r && r.gesendet === false && /another order is running/.test(String(r.reason || "")); i++) { await sleep(1500); r = await senden1(stufeX, betrag, auftragId); }
+    return r;
+  };
+
+  // Stufe 2: Rest der ersten Order bestaetigt weg, dann der Rest zur Mindestquote. Rueckgabe { ende?, unsicher?, bleibt?, B? }.
+  const zumMarkt = async () => {
+    const offen = r2(v.einsatz - summeGematcht(orders));
+    if (offen < MIN_EINSATZ) { ctx.log(`orbitxch: Order ${o1.ticket} · Rest ${offen} € unter Orbits Mindesteinsatz ${MIN_EINSATZ} € — bleibt zu ${o1.preis} stehen`); return { bleibt: true }; }
+    const w = await restWeg(tabId, v, o1.ticket, o1.zeile || { offerId: o1.ticket, side: "BACK", selectionId: v.selectionId, sizeMatched: o1.m, sizeRemaining: o1.r }, ctx);
+    if (w.stand) uebernehmen(o1, [w.stand], v);
+    if (!w.bestaetigt) { o1.storniert = true; o1.grund = String((w.s && (w.s.grund || w.s.error)) || "?").slice(0, 80); return { ende: "cancelling order " + o1.ticket + " NOT confirmed (" + String((w.s && (w.s.grund || w.s.error)) || "?").slice(0, 60) + ")" }; }
+    o1.r = 0; o1.fertig = true;
+    const rest = r2(v.einsatz - summeGematcht(orders));
+    if (rest < MIN_EINSATZ) return { ende: rest > 0.009 ? "rest " + rest + " € below Orbit's minimum stake" : "fully matched" };
+    const a2 = await senden("markt", rest, nr + "-2");
+    if (a2 && a2.gesendet === false && !a2.error) { ctx.log("orbitxch: zweite Order nicht gesendet · " + String(a2.reason || "?").slice(0, 160)); return { ende: "second order not sent (" + String(a2.reason || "?").replace(/ — nothing sent$/, "").slice(0, 90) + ")" }; }
+    if (!a2 || a2.error || a2.gesendet !== true || a2.unklar || (!a2.abgelehnt && (a2.ok !== true || !a2.offerId))) {
+      ohneNachlesen = true;   // die Nummer der zweiten Order ist unbekannt: spaeter laesst sich nichts sicher nachlesen
+      return { ende: "second order unclear", unsicher: "Orbit: second order (" + rest + " € at the minimum) UNCLEAR (" + String((a2 && (a2.grund || a2.error)) || "no order number").slice(0, 80) + ") — check Orbit" };
+    }
+    if (a2.abgelehnt) { ctx.log("orbitxch: zweite Order abgelehnt · " + String(a2.grund || "?").slice(0, 120)); return { ende: "second order refused (" + String(a2.grund || "?").slice(0, 80) + ")" }; }
+    const o2 = neu(a2, "markt", rest); orders.push(o2);
+    await merkeLauf(ctx, nr, Object.assign({}, lauf, { tickets: orders.map((o) => o.ticket) }));
+    ctx.log(`orbitxch: Stufe 2 · Order ${o1.ticket}: ${o1.m} € zu ${o1.preis}, Rest storniert · Order ${o2.ticket}: ${rest} € zur Mindestquote ${grenze} (Markt ${Number(a2.roh) > 1 ? a2.roh : "—"}) · nach ${Math.round((Date.now() - t0) / 1000)} s`);
+    return { B: Number(a2.roh) > 1 ? Number(a2.roh) : null };
+  };
+
+  try {
+    for (;;) {
+      if (Date.now() >= bis) { ende = "time up"; break; }
+      await sleep(Math.max(0, Math.min(erstes ? BACK_FRIST_MS : GEDULD_TAKT_MS, bis - Date.now())));
+      erstes = false;
+      const l = await imTab(tabId, { art: "lage", marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
+      if (!l || !l.ok || !Array.isArray(l.wetten)) { if (++fehler >= LAGE_FEHLER_MAX) { ende = "state not readable (" + String((l && (l.grund || l.error)) || "empty").slice(0, 60) + ")"; break; } continue; }
+      fehler = 0;
+      for (const o of orders) if (!o.fertig) uebernehmen(o, l.wetten, v);
+      if (orders.some((o) => o.fremd)) { ende = "an order does not match the order sent"; unsicher = "Orbit: order " + orders.find((o) => o.fremd).ticket + " does not match the order sent — check Orbit"; ohneNachlesen = true; break; }
+      if (orders.every((o) => o.fertig || (o.gelesen && !(o.r > 0)))) { ende = "no rest open"; break; }
+      const mk = l.markt;
+      if (mk) {
+        if (!mk.passt) { ende = "price picture belongs to another market"; break; }
+        if (mk.status !== "OPEN") { ende = "market " + String(mk.status).slice(0, 12); break; }
+        if (mk.inPlay) { ende = "game went in-play"; break; }
+        if (!mk.aktiv) { ende = "selection not active"; break; }
+        const Bj = Number(mk.back) > 1 ? Number(mk.back) : null;
+        if (Bj && stufe === "besser") {
+          if (Bj >= grenze - 1e-9 && (!Bhoch || Bj > Bhoch)) Bhoch = Bj;
+          if (Bhoch && Bj < Bhoch - 1e-9) {
+            if (Bj >= grenze - 1e-9) { if (wechsel > 0) ctx.log(`orbitxch: Order ${o1.ticket} · Markt faellt ${Bhoch} → ${Bj} · jetzt zum Markt sichern`); wechsel = 0; }
+            else if (B0 && B0 >= grenze - 1e-9) { ende = "price fell below the minimum (" + Bhoch + " → " + Bj + ")"; break; }
+          }
+        }
+        if (Bj && Bref && Bj < grenze - 1e-9 && Bj <= stufenAb(Bref, FALL_STUFEN) + 1e-9) { ende = "price fell (" + Bref + " → " + Bj + ")"; break; }
+      }
+      if (stufe === "besser" && Date.now() >= wechsel) {
+        const w = await zumMarkt();
+        if (w.ende) { ende = w.ende; if (w.unsicher) unsicher = w.unsicher; break; }
+        stufe = "markt";
+        if (w.B) Bref = w.B;
+      }
+    }
+  } catch (e) { ende = "error"; unsicher = "Orbit: " + String((e && e.message) || e).slice(0, 100) + " — check Orbit (orders " + orders.map((o) => o.ticket).join(", ") + ")"; }
+
+  // Schluss: alle Reste stornieren (derselbe Weg wie beim sofortigen Setzen). Eine Order ohne bestaetigtes Ende macht das Ergebnis unsicher.
+  let grund = "";
+  for (const o of orders) {
+    if (o.fertig || (o.gelesen && !(o.r > 0))) { o.fertig = true; continue; }
+    if (o.fremd || o.storniert) continue;   // nie ein zweiter Storno; eine fremde Zeile wird nicht angefasst
+    try {
+      const w = await restWeg(tabId, v, o.ticket, o.zeile || { offerId: o.ticket, side: "BACK", selectionId: v.selectionId, sizeMatched: o.m, sizeRemaining: o.r }, ctx);
+      if (w.stand) uebernehmen(o, [w.stand], v);
+      if (w.bestaetigt) { o.fertig = true; o.r = 0; } else grund = grund || String((w.s && (w.s.grund || w.s.error)) || "?").slice(0, 80);
+    } catch (e) { grund = grund || String((e && e.message) || e).slice(0, 80); }
+  }
+  grund = grund || (orders.find((o) => o.grund) || {}).grund || "?";
+  const gematcht = summeGematcht(orders), sek = Math.round((Date.now() - t0) / 1000);
+  const summe = orders.reduce((s, o) => s + (Number(o.m) || 0) * (o.avg > 1 ? o.avg : o.preis), 0);
+  const schnitt = gematcht > 0 ? Math.round((summe / gematcht) * 10000) / 10000 : null;
+  const tickets = orders.map((o) => o.ticket), haupt = (orders.slice().sort((x, y) => (y.m || 0) - (x.m || 0))[0] || o1).ticket;
+  const teile = orders.map((o) => o.stufe + " " + o.preis + ": " + r2(o.m) + " €").join(", ");
+  const cur = (orders.find((o) => o.cur) || {}).cur;
+  const vergleich = schnitt && B0 && B0 >= grenze - 1e-9 ? " · " + (schnitt >= B0 ? "+" : "") + Math.round((schnitt / B0 - 1) * 1000) / 10 + " % vs market at start " + B0 : (B0 ? " · market at start " + B0 : "");
+  const offenGeblieben = orders.some((o) => !o.fertig);
+  ctx.log(`orbitxch: geduldig Ende · ${ende}${unsicher || offenGeblieben ? " · UNSICHER" : ""} · ${gematcht} von ${v.einsatz} €${schnitt ? " · Schnitt " + schnitt + " roh" : ""} · ${teile} · nach ${sek} s${vergleich}`);
+  if (unsicher || offenGeblieben) {
+    const n = ohneNachlesen ? undefined : Object.assign(spaeter(o1.ticket, grenze), orders.length > 1 ? { tickets } : {});
+    return await fertig({ status: "uncertain", reason: unsicher || ("Orbit: cancelling the unmatched rest NOT confirmed (" + grund + ") — check Orbit, a resting order may still match"), ticket: haupt,
+      odds: schnitt ? effektiv(schnitt, 10000) : effektiv(B0 || grenze), stake: gematcht > 0 ? gematcht : undefined, cur, note: gematcht > 0 ? "Orbit matched " + gematcht + " of " + v.einsatz + " € so far (" + teile + ")" : undefined, nachlesen: n });
+  }
+  if (!(gematcht > 0)) return await fertig({ status: "failed", reason: "Orbit: nothing matched at ≥ " + grenze + " (patient order " + teile + ", " + sek + " s, " + ende + ") — order cancelled, no bet", ticket: o1.ticket });
+  if (schnitt < grenze - 1e-6) return await fertig({ status: "uncertain", reason: "Orbit: orders " + tickets.join(", ") + " show an average " + schnitt + " below the limit " + grenze + " — check Orbit", ticket: haupt, stake: gematcht, odds: effektiv(schnitt, 10000), cur });
+  const teil = gematcht < v.einsatz - 0.01;
+  return await fertig({ status: "placed", stake: gematcht, odds: effektiv(schnitt, 10000), ticket: haupt, verified: true, rawOdds: schnitt, cur,
+    note: "Orbit patient order: matched " + gematcht + " of " + v.einsatz + " € @ " + schnitt + " (" + teile + ") after " + sek + " s" + vergleich + (teil ? " · rest cancelled (" + ende + ")" : "") + (tickets.length > 1 ? " · orders " + tickets.join(", ") : "") });
+}
+
 async function setzenEinmal(p, stakeEur, ctx, nr) {
   const nein = (reason, extra) => Object.assign({ status: "blocked", reason: /nothing sent/.test(reason) ? reason : reason + " — nothing sent" }, extra || {});
   if (!ctx || typeof ctx.storageGet !== "function" || typeof ctx.storageSet !== "function") return nein("Orbit: no storage for the order number");
@@ -180,7 +389,8 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   const offenTab = await seitenTab(ctx);
   if (offenTab.error) { standMerken(false, "Orbit: " + offenTab.error); return nein("Orbit: " + offenTab.error); }
   const tabId = offenTab.tabId;
-  ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv`);
+  const bis = v.live ? 0 : geduldBis(p, Date.now());   // 09.12.2026: vor dem Anpfiff mit genug Restzeit geduldig (Abschnitt GEDULD)
+  ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv${bis ? " · geduldig bis " + uhrzeit(bis) + " UTC" : ""}`);
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
   // AB HIER kann die Order bei Orbit sein: nur eine Antwort des Tabs mit gesendet:false ist noch ein sicheres „nicht gesendet“.
@@ -188,7 +398,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   // Merker fuer das spaetere Nachlesen einer unsicheren Order mit Ticket: nur Nummern und Betraege, nichts vom Konto.
   const spaeter = (ticket, grenze) => ({ pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, ticket: String(ticket), wunsch: v.einsatz, grenze: Number(grenze) || null, bis: Date.now() + SPAETER_BIS_MS });
   const t0 = Date.now();
-  const a = await imTab(tabId, { art: "setzen", auftragId: nr, armed: true, sport: v.sport, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds }, SETZEN_MS);
+  const a = await imTab(tabId, Object.assign({ art: "setzen", auftragId: nr, armed: true, sport: v.sport, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds }, bis ? { geduld: true, stufe: "besser" } : {}), SETZEN_MS);
   if (a && a.gesendet === false && !a.error) {
     await vergiss(ctx, nr);
     const reason = a.fehltKern ? "Orbit: the page was reloaded before the order — nothing sent" : String(a.reason || "Orbit: not sent — nothing sent");
@@ -207,49 +417,22 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   if (a.ok !== true || !a.offerId) return await fertig({ status: "uncertain", reason: "Orbit: order accepted without an order number — check Orbit", odds: oddsMarkt });
   const ticket = String(a.offerId);
   standMerken(true, "signed in");
+  if (bis) return await geduldWarten(p, v, ctx, nr, tabId, bis, a, fertig, spaeter);
   try {
     // Live: Orbit nimmt die Order erst nach der Annahme-Verzoegerung an (betDelay s) — vorher steht sie nicht im Buch
     const verz = Math.max(0, Number(a.betDelay) || 0) * 1000, warten = Math.min(LIVE_WARTEN_MAX_MS, Math.max(BACK_FRIST_MS, verz > 0 ? verz + LIVE_PUFFER_MS : 0));
     ctx.log(`orbitxch: Order ${ticket} gesendet · Limit ${grenze} · Markt ${roh} · Annahme-Verzoegerung ${verz / 1000} s · lese nach ${warten / 1000} s`);
     await sleep(warten);
-    const lies = async () => {
-      const o = await imTab(tabId, { art: "offen", marketId: v.marketId, offerId: ticket }, OFFEN_MS);
-      if (!o || !o.ok || !Array.isArray(o.wetten)) return { lesbar: false, grund: (o && (o.grund || o.error)) || "empty" };
-      const z = o.wetten.filter((x) => x && String(x.offerId) === ticket);
-      return { lesbar: true, anzahl: z.length, wette: z.length === 1 ? z[0] : null };
-    };
+    const lies = () => wetteLesen(tabId, v.marketId, ticket);
     let l = await lies();
     for (let i = 0; !l.wette && i < 2; i++) { await sleep(2000); l = await lies(); }
     let wt = l.wette, nachgelesen = false;
     if (!wt) return await fertig({ status: "uncertain", reason: "Orbit: state of order " + ticket + " not readable (" + String(l.lesbar ? (l.anzahl ? "several rows" : "not among the current bets") : l.grund).slice(0, 80) + ") — check Orbit (a rest may still be open)", ticket, odds: oddsMarkt, nachlesen: spaeter(ticket, grenze) });
     if (String(wt.side) !== "BACK" || String(wt.selectionId) !== v.selectionId) return await fertig({ status: "uncertain", reason: "Orbit: order " + ticket + " does not match the order sent — check Orbit", ticket, odds: oddsMarkt });
     if (Number(wt.sizeRemaining) > 0) {
-      const s = await imTab(tabId, { art: "storno", marketId: v.marketId, offerId: ticket }, STORNO_MS);
-      let bestaetigt = !!(s && s.ok === true), stand = (s && s.danach) || (s && s.davor) || wt;
-      // Storno angenommen, Rest aber noch im Buch: nur noch einmal LESEN, kein zweiter Storno. In orbit-auftraege.ndjson zeigte das Lesen nach 1,2 s
-      // bei 30 von 170 BACK-Stornos noch PLACED; zwei spaetere Lesungen (58 s) zeigten CANCELLED.
-      if (!bestaetigt && s && s.angenommen === true) {
-        for (let i = 0; !bestaetigt && i < 3; i++) {
-          await sleep(2000);
-          const n = await lies();
-          if (n.wette) { stand = n.wette; bestaetigt = !(Number(n.wette.sizeRemaining) > 0); }
-          else if (n.lesbar && !n.anzahl && !(Number(stand.sizeMatched) > 0)) { stand = Object.assign({}, stand, { sizeRemaining: 0, offerState: "GONE" }); bestaetigt = true; }
-        }
-      }
-      // Pohang–Gamba, Unentschieden live: Orbit lehnte den Storno ab (HTTP 400), gemeldet
-      // wurden 0,27 statt 10 €, der Rest wurde danach doch angenommen. Darum weiter LESEN, kein zweiter Storno, bis kein Rest mehr im Buch steht
-      // (angenommen, gestrichen oder verfallen). Fehlt die Zeile, wird nichts geraten. Bleibt der Rest, liest der Status-Takt spaeter nach.
-      if (!bestaetigt) {
-        ctx.log(`orbitxch: Storno nicht bestaetigt · Order ${ticket} · lese bis ${NACHLESEN_MS / 1000} s nach`);
-        for (let i = 0; i < NACHLESEN_MS / NACHLESEN_TAKT_MS && Number(stand.sizeRemaining) > 0; i++) {
-          await sleep(NACHLESEN_TAKT_MS);
-          const n = await lies();
-          if (n.wette) stand = n.wette;
-          else if (n.lesbar && !n.anzahl) break;
-        }
-        bestaetigt = !(Number(stand.sizeRemaining) > 0) && String(stand.offerId) === ticket && String(stand.side) === "BACK" && String(stand.selectionId) === v.selectionId;
-        nachgelesen = bestaetigt;
-      }
+      const w = await restWeg(tabId, v, ticket, wt, ctx), s = w.s, stand = w.stand;
+      let bestaetigt = w.bestaetigt;
+      nachgelesen = w.nachgelesen;
       if (!bestaetigt) {
         const m = r2(stand.sizeMatched);
         return await fertig({ status: "uncertain", reason: "Orbit: cancelling the unmatched rest NOT confirmed (" + String((s && (s.grund || s.error)) || "?").slice(0, 80) + ") — check Orbit, a resting order may still match", ticket,
@@ -280,35 +463,70 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
 // echten Betrag, sonst failed. Fehlt die Zeile, bleibt es unsicher (abgerechnet oder gestrichen ist von hier nicht zu unterscheiden), ebenso ein
 // Schnitt unter dem Limit. Benutzt nur einen schon offenen Orbit-Tab. Rueckgabe [{ proposalId, res }]: alle Klaerungen der letzten 24 h, nicht nur
 // die neuen — die Engine berichtigt nur Quittungen, die noch uncertain sind; ging ein Schreiben verloren, klappt es beim naechsten Takt.
+// 09.12.2026: Endstand einer oder mehrerer Orders (Merker n mit ticket oder tickets, die geduldige Order hat bis zu zwei). Endgueltig nur, wenn JEDE Order
+// genau eine Zeile hat, BACK, dieselbe Auswahl, kein Rest. Rueckgabe { gematcht, schnitt, cur, tickets, haupt } oder null (noch offen / nicht lesbar).
+async function endstand(tabId, n) {
+  const tickets = Array.isArray(n.tickets) && n.tickets.length ? n.tickets.map(String) : [String(n.ticket)];
+  let gematcht = 0, summe = 0, cur, haupt = tickets[0], hoechst = -1, einzeln = null;
+  for (const t of tickets) {
+    const o = await imTab(tabId, { art: "offen", marketId: n.marketId, offerId: t }, OFFEN_MS);
+    if (!o || !o.ok || !Array.isArray(o.wetten)) return null;
+    const z = o.wetten.filter((x) => x && String(x.offerId) === t);
+    if (z.length !== 1) return null;
+    const w = z[0];
+    if (String(w.side) !== "BACK" || String(w.selectionId) !== String(n.selectionId) || Number(w.sizeRemaining) > 0) return null;
+    const m = r2(w.sizeMatched), preis = Number(w.averagePrice) > 1 ? Number(w.averagePrice) : (tickets.length > 1 && Number(w.price) > 1 ? Number(w.price) : Number(n.grenze));
+    gematcht += m; summe += m * preis; einzeln = preis; cur = cur || fremdWaehrung(w);
+    if (m > hoechst) { hoechst = m; haupt = t; }
+  }
+  gematcht = r2(gematcht);
+  const schnitt = gematcht > 0 ? (tickets.length > 1 ? Math.round((summe / gematcht) * 10000) / 10000 : einzeln) : null;
+  return { gematcht, schnitt, cur, tickets, haupt };
+}
+function ergebnisSpaeter(st, n, waise) {
+  const extra = Object.assign({ nachgelesen: true, pid: n.pid }, waise ? { waise: true } : {});
+  const mehr = st.tickets.length > 1 ? " (orders " + st.tickets.join(", ") + ")" : "";
+  return st.gematcht > 0
+    ? Object.assign({ status: "placed", stake: st.gematcht, odds: effektiv(st.schnitt, 10000), ticket: st.haupt, verified: true, rawOdds: st.schnitt, cur: st.cur, note: "read again later: Orbit matched " + st.gematcht + " of " + n.wunsch + " € @ " + st.schnitt + mehr }, extra)
+    : Object.assign({ status: "failed", reason: "Orbit: read again later — nothing matched and the order is no longer open, no bet", ticket: st.haupt }, extra);
+}
 export async function nachlesen(ctx) {
   if (!ctx || typeof ctx.storageGet !== "function") return [];
   let m; try { m = (await ctx.storageGet(MERKER)) || {}; } catch (_) { return []; }
-  const jetzt = Date.now(), aus = [], offen = [];
+  const jetzt = Date.now(), aus = [], offen = [], waisen = [];
   for (const nr of Object.keys(m)) {
     const e = m[nr], res = e && e.res;
+    // 09.12.2026: eine geduldige Order, deren Lauf nicht mehr lebt (Worker neu gestartet), 15 s nach ihrem Ende: Reste stornieren, Ergebnis melden.
+    if (e && e.stand === "laeuft" && e.lauf && Array.isArray(e.lauf.tickets) && e.lauf.tickets.length && !_laufend.has(nr) && jetzt > Number(e.lauf.bis) + WAISE_NACH_MS && jetzt - (Number(e.ts) || 0) < SPAETER_BIS_MS) { waisen.push(nr); continue; }
     if (!e || e.stand !== "fertig" || !res) continue;
-    if (res.nachgelesen === true && res.pid && jetzt - (Number(e.ts) || 0) < KORREKTUR_GILT_MS) aus.push({ proposalId: res.pid, res });
-    else if (res.status === "uncertain" && res.nachlesen && res.nachlesen.ticket && jetzt < Number(res.nachlesen.bis)) offen.push(nr);
+    // Eine verwaiste Order bringt den Vorschlag mit: die Engine legt damit die Quittung an, falls es keine gibt (der Worker brach vor der Quittung ab).
+    const mehr = e.lauf && e.lauf.vorschlag ? { vorschlag: e.lauf.vorschlag, wunsch: e.lauf.wunsch } : {};
+    if (res.nachgelesen === true && res.pid && jetzt - (Number(e.ts) || 0) < KORREKTUR_GILT_MS) aus.push(Object.assign({ proposalId: res.pid, res }, mehr));
+    else if (res.status === "uncertain" && res.nachlesen && res.nachlesen.ticket && jetzt < Number(res.nachlesen.bis)) { offen.push(nr); if (res.waise === true && mehr.vorschlag) aus.push(Object.assign({ proposalId: res.nachlesen.pid, res }, mehr)); }
   }
-  if (!offen.length) return aus;
+  if (!offen.length && !waisen.length) return aus;
   const tab = (await offeneTabs())[0];
   if (!tab || (await kernBereit(tab.id))) return aus;
+  for (const nr of waisen) {
+    const l = m[nr].lauf, tickets = l.tickets.map(String);
+    for (const t of tickets) await imTab(tab.id, { art: "storno", marketId: l.marketId, offerId: t }, STORNO_MS);   // nichts offen = nichts zu tun (das Script prueft selbst)
+    const n = Object.assign({ pid: String(l.pid), marketId: l.marketId, selectionId: String(l.selectionId), ticket: tickets[0], wunsch: l.wunsch, grenze: l.grenze, bis: Date.now() + SPAETER_BIS_MS }, tickets.length > 1 ? { tickets } : {});
+    const st = await endstand(tab.id, n), gut = st && !(st.gematcht > 0 && !(st.schnitt >= Number(n.grenze) - 1e-6));
+    const res = gut ? ergebnisSpaeter(st, n, true)
+      : { status: "uncertain", reason: "Orbit: the Agent stopped while a patient order was resting — rest cancelled, final state not readable yet; check Orbit (orders " + tickets.join(", ") + ")", ticket: tickets[0], nachlesen: n, waise: true };
+    await merkerAendern(ctx, (mm) => { mm[nr] = { stand: "fertig", ts: Date.now(), res, lauf: l }; });
+    ctx.log(`orbitxch: verwaiste Order ${tickets.join(", ")} aufgeraeumt · ${gut ? (st.gematcht > 0 ? st.gematcht + " von " + l.wunsch + " € gematcht" : "nichts gematcht") : "Stand noch offen, lese spaeter nach"}`);
+    aus.push({ proposalId: String(l.pid), res, vorschlag: l.vorschlag, wunsch: l.wunsch });
+  }
   for (const nr of offen) {
-    const n = m[nr].res.nachlesen, ticket = String(n.ticket);
-    const o = await imTab(tab.id, { art: "offen", marketId: n.marketId, offerId: ticket }, OFFEN_MS);
-    if (!o || !o.ok || !Array.isArray(o.wetten)) continue;
-    const z = o.wetten.filter((x) => x && String(x.offerId) === ticket);
-    if (z.length !== 1) continue;
-    const w = z[0];
-    if (String(w.side) !== "BACK" || String(w.selectionId) !== String(n.selectionId) || Number(w.sizeRemaining) > 0) continue;
-    const gematcht = r2(w.sizeMatched), schnitt = Number(w.averagePrice) > 1 ? Number(w.averagePrice) : Number(n.grenze);
-    if (gematcht > 0 && !(schnitt >= Number(n.grenze) - 1e-6)) continue;
-    const res = gematcht > 0
-      ? { status: "placed", stake: gematcht, odds: effektiv(schnitt, 10000), ticket, verified: true, rawOdds: schnitt, cur: fremdWaehrung(w), note: "read again later: Orbit matched " + gematcht + " of " + n.wunsch + " € @ " + schnitt, nachgelesen: true, pid: n.pid }
-      : { status: "failed", reason: "Orbit: read again later — nothing matched and the order is no longer open, no bet", ticket, nachgelesen: true, pid: n.pid };
-    await merkeFertig(ctx, nr, res);
-    ctx.log(`orbitxch: nachgelesen · Order ${ticket} · ${gematcht > 0 ? gematcht + " von " + n.wunsch + " € gematcht" : "nichts gematcht"}`);
-    aus.push({ proposalId: n.pid, res });
+    const e = m[nr], n = e.res.nachlesen;
+    const st = await endstand(tab.id, n);
+    if (!st) continue;
+    if (st.gematcht > 0 && !(st.schnitt >= Number(n.grenze) - 1e-6)) continue;
+    const res = ergebnisSpaeter(st, n, e.res.waise === true);
+    await merkerAendern(ctx, (mm) => { mm[nr] = Object.assign({ stand: "fertig", ts: Date.now(), res }, e.lauf ? { lauf: e.lauf } : {}); });
+    ctx.log(`orbitxch: nachgelesen · Order ${st.tickets.join(", ")} · ${st.gematcht > 0 ? st.gematcht + " von " + n.wunsch + " € gematcht" : "nichts gematcht"}`);
+    aus.push(Object.assign({ proposalId: n.pid, res }, e.lauf && e.lauf.vorschlag ? { vorschlag: e.lauf.vorschlag, wunsch: e.lauf.wunsch } : {}));
   }
   return aus;
 }
