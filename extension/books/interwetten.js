@@ -14,7 +14,7 @@ import { imTab, alsJson, r2 } from "./konto-lesen.js";
 const ORIGIN = "https://www.interwetten.gr";
 
 export const id = "interwetten";
-export const sports = { fb: true, basket: true, tennis: true, volleyball: true, baseball: true, handball: true };   // 1.2.89: + Drop-Sportarten, die Interwetten fuehrt (collectors/interwetten.js SPORT); Auswahl immer genau vom Operator
+export const sports = { fb: true, basket: true, tennis: true, volleyball: true, baseball: true, handball: true, icehockey: true, amfootball: true };   // 1.2.89: + Drop-Sportarten, die Interwetten fuehrt (collectors/interwetten.js SPORT); 1.2.93 (10.12.2026): + Eishockey, Am. Football (2-Weg inkl. Verlaengerung); Auswahl immer genau vom Operator
 export const kombi = true;   // 1.2.79: Kombis ueber content/interwetten-place.js iwKombi → IWSETZEN.setzenKombi
 export const hosts = { interwetten: { origin: ORIGIN } };
 
@@ -81,13 +81,15 @@ async function seitenTab(ctx, mitKombi) {
 // (legs[].outcomeId = "<Ausgang>.<Markt>.<Spiel>", wie bookRef.outcomeId der Einzelwette) — die Engine sucht nie selbst eine Auswahl und
 // uebersetzt nie Heim/Gast. Nur vor dem Anpfiff (engine-core prueft startsTs). Auftrags-Nummer je Versuch: der Tab fuehrt sie nie zweimal aus.
 // Kein Nachfragen: der Tab antwortet erst mit dem Ergebnis (das Buch entscheidet in Sekunden; sendMessage wartet).
-const KOMBI_SPORT_SEITE = { fb: true, basket: true };
+// alle Sportarten der Einzelwette — der Wettschein der Seite kennt keine Sportart, nur die
+// drei Nummern je Bein; welcher Markt das ist, hat der Operator aus seinem Edge-Dienst bestimmt (Handball: nur Heim/Gast im 1X2 regulaer).
+const KOMBI_SPORT_SEITE = { fb: true, basket: true, tennis: true, volleyball: true, baseball: true, handball: true, icehockey: true, amfootball: true };
 let _kombiNr = 0;
 async function placeKombi(p, stakeEur, ctx) {
   const legs = [];
   for (let i = 0; i < (Array.isArray(p.legs) ? p.legs.length : 0); i++) {
     const L = p.legs[i] || {}, feed = (L.sport == null || L.sport === "") ? "fb" : String(L.sport);
-    if (!KOMBI_SPORT_SEITE[feed]) return { status: "blocked", reason: "interwetten: leg " + (i + 1) + " — sport " + feed + " is not connected for parlays (football, basketball)" };
+    if (!KOMBI_SPORT_SEITE[feed]) return { status: "blocked", reason: "interwetten: leg " + (i + 1) + " — sport " + feed + " is not connected for parlays" };
     const m = /^(\d{4,13})\.(\d{4,13})\.(\d{4,13})$/.exec(String(L.outcomeId == null ? "" : L.outcomeId));
     if (!m) return { status: "blocked", reason: "interwetten: leg " + (i + 1) + " without the exact selection of the operator (outcomeId) — nothing sent" };
     if (!(Number(L.minOdds) > 1)) return { status: "blocked", reason: "interwetten: leg " + (i + 1) + " without minimum odds — nothing sent" };
@@ -111,7 +113,7 @@ async function placeKombi(p, stakeEur, ctx) {
 export async function place(p, stakeEur, ctx) {
   if (p.mkt === "parlay") return await placeKombi(p, stakeEur, ctx);
   const feed = (p.sport == null || p.sport === "") ? "fb" : String(p.sport);
-  if (!sports[feed]) return { status: "blocked", reason: "interwetten: sport " + feed + " is not connected (football, basketball, tennis, volleyball, baseball, handball)" };
+  if (!sports[feed]) return { status: "blocked", reason: "interwetten: sport " + feed + " is not connected (football, basketball, tennis, volleyball, baseball, handball, ice hockey, American football)" };
   if (p.mkt && p.mkt !== "ml") return { status: "blocked", reason: "interwetten: market " + String(p.mkt) + " is not connected (match winner only)" };
   const ref = String((p.bookRef && p.bookRef.outcomeId) == null ? "" : p.bookRef.outcomeId), m = /^(\d{4,13})\.(\d{4,13})\.(\d{4,13})$/.exec(ref);
   if (!m) return { status: "blocked", reason: "interwetten: bookRef.outcomeId missing (without the exact selection of the operator nothing is placed)" };
