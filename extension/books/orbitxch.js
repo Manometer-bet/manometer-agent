@@ -25,7 +25,7 @@
 
 const ORIGIN = "https://orbitxch.com", ORIGIN_WWW = "https://www.orbitxch.com";
 const TAB_MUSTER = [ORIGIN + "/*", ORIGIN_WWW + "/*"];
-const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-4";    // KERN wie im Script (1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
+const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-5";    // KERN wie im Script (1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
 const PROVISION = 0.03;                                                // Orbit: 3 % auf den Netto-Gewinn (wie ORBIT_PROVISION im Operator)
 const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit minBetSize 7 €; 200 € = Grenze des Auftragswegs beim Operator
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
@@ -167,7 +167,11 @@ function vorschlagLesen(p, stakeEur) {
   // Preisbild inPlay meldet, Markt OPEN, Laeufer ACTIVE; gewartet wird wie im Fussball (betDelay + 2,5 s, hoechstens 15 s).
   const live = p.live === true || !!(p.eventIdentity && p.eventIdentity.live === true);
   if ((p.mkt || "ml") !== "ml") return nein("Orbit: market " + String(p.mkt) + " is not connected (match winner only)");
-  if ((p.scope || "match") !== "match") return nein("Orbit: scope " + String(p.scope) + " is not connected (whole match only)");
+  // Fussball 1. Halbzeit (scope h1) = Orbits Markt
+  // HALF_TIME „Half Time“. Gemessen 16.12. im Konto (Fleetwood – Everton): eigene Markt-Nummer, dieselben drei Laeufer mit denselben
+  // Auswahl-Nummern wie Match Odds („The Draw“ 58805), Provision 3, turnInPlayEnabled. Das Seiten-Script prueft den Markt-Typ je scope.
+  const scope = (p.scope == null || p.scope === "") ? "match" : String(p.scope);
+  if (!(scope === "match" || (scope === "h1" && feed === "fb"))) return nein("Orbit: scope " + scope.slice(0, 12) + " is not connected (whole match; 1st half only in football)");
   if (p.line != null || p.legs != null) return nein("Orbit: lines and parlays are not connected");
   if (p.side != null && String(p.side).toUpperCase() !== "BACK") return nein("Orbit: only BACK is connected");
   if (!(p.sel === "home" || p.sel === "draw" || p.sel === "away")) return nein("Orbit: selection side " + String(p.sel).slice(0, 8) + " unknown");
@@ -180,7 +184,7 @@ function vorschlagLesen(p, stakeEur) {
   const einsatz = r2(stakeEur);
   if (!(einsatz >= MIN_EINSATZ)) return nein("Orbit: stake " + einsatz + " € below the Orbit minimum " + MIN_EINSATZ + " €");
   if (einsatz > MAX_EINSATZ) return nein("Orbit: stake " + einsatz + " € above " + MAX_EINSATZ + " €");
-  return { eventId, marketId: m[1], selectionId: m[2], sel: p.sel, sport: feed, einsatz, minOdds: Number(p.minOdds), live };
+  return { eventId, marketId: m[1], selectionId: m[2], sel: p.sel, sport: feed, scope, einsatz, minOdds: Number(p.minOdds), live };
 }
 
 // Eine Order lesen (nur diese Nummer). { lesbar, anzahl, wette } — wette nur, wenn genau eine Zeile.
@@ -275,7 +279,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   ctx.log(`orbitxch: geduldig · Order ${o1.ticket} · BACK ${v.einsatz} € @ ${o1.preis} roh (Markt ${B0 || "—"} · Lay ${a1.lay || "—"} · Tiefe ${a1.tiefe != null ? a1.tiefe : "?"} € · k ${pct(a1.k)}${a1.schlange ? " · Schlange" : ""}) · Mindestquote ${grenze} roh · steht bis ${uhrzeit(bis)} UTC`);
   let stufe = o1.preis > grenze + 1e-9 ? "besser" : "markt", wechsel = t0 + Math.min(GEDULD_BESSER_MAX_MS, (bis - t0) * GEDULD_BESSER_ANTEIL);
   let Bref = B0, Bhoch = B0 && B0 >= grenze - 1e-9 ? B0 : null, fehler = 0, ende = "", unsicher = "", ohneNachlesen = false, erstes = true;
-  const senden1 = (stufeX, betrag, auftragId) => imTab(tabId, { art: "setzen", auftragId, armed: true, sport: v.sport, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: false, amount: betrag, minOdds: v.minOdds, geduld: true, stufe: stufeX }, SETZEN_MS);
+  const senden1 = (stufeX, betrag, auftragId) => imTab(tabId, { art: "setzen", auftragId, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: false, amount: betrag, minOdds: v.minOdds, geduld: true, stufe: stufeX }, SETZEN_MS);
   // Der Tab setzt immer nur einen Auftrag zugleich; laeuft dort gerade ein anderer (nichts gesendet), bis zu dreimal kurz warten.
   const senden = async (stufeX, betrag, auftragId) => {
     let r = await senden1(stufeX, betrag, auftragId);
@@ -311,7 +315,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
       if (Date.now() >= bis) { ende = "time up"; break; }
       await sleep(Math.max(0, Math.min(erstes ? BACK_FRIST_MS : GEDULD_TAKT_MS, bis - Date.now())));
       erstes = false;
-      const l = await imTab(tabId, { art: "lage", marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
+      const l = await imTab(tabId, { art: "lage", scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
       if (!l || !l.ok || !Array.isArray(l.wetten)) { if (++fehler >= LAGE_FEHLER_MAX) { ende = "state not readable (" + String((l && (l.grund || l.error)) || "empty").slice(0, 60) + ")"; break; } continue; }
       fehler = 0;
       for (const o of orders) if (!o.fertig) uebernehmen(o, l.wetten, v);
@@ -390,7 +394,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   if (offenTab.error) { standMerken(false, "Orbit: " + offenTab.error); return nein("Orbit: " + offenTab.error); }
   const tabId = offenTab.tabId;
   const bis = v.live ? 0 : geduldBis(p, Date.now());   // 09.12.2026: vor dem Anpfiff mit genug Restzeit geduldig (Abschnitt GEDULD)
-  ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv${bis ? " · geduldig bis " + uhrzeit(bis) + " UTC" : ""}`);
+  ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}${v.scope === "h1" ? ", 1. Halbzeit (HALF_TIME)" : ""}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv${bis ? " · geduldig bis " + uhrzeit(bis) + " UTC" : ""}`);
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
   // AB HIER kann die Order bei Orbit sein: nur eine Antwort des Tabs mit gesendet:false ist noch ein sicheres „nicht gesendet“.
@@ -398,7 +402,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   // Merker fuer das spaetere Nachlesen einer unsicheren Order mit Ticket: nur Nummern und Betraege, nichts vom Konto.
   const spaeter = (ticket, grenze) => ({ pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, ticket: String(ticket), wunsch: v.einsatz, grenze: Number(grenze) || null, bis: Date.now() + SPAETER_BIS_MS });
   const t0 = Date.now();
-  const a = await imTab(tabId, Object.assign({ art: "setzen", auftragId: nr, armed: true, sport: v.sport, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds }, bis ? { geduld: true, stufe: "besser" } : {}), SETZEN_MS);
+  const a = await imTab(tabId, Object.assign({ art: "setzen", auftragId: nr, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds }, bis ? { geduld: true, stufe: "besser" } : {}), SETZEN_MS);
   if (a && a.gesendet === false && !a.error) {
     await vergiss(ctx, nr);
     const reason = a.fehltKern ? "Orbit: the page was reloaded before the order — nothing sent" : String(a.reason || "Orbit: not sent — nothing sent");
