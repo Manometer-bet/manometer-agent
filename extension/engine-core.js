@@ -7,7 +7,7 @@
 "use strict";
 
 export const ENGINE_MARKETS = {
-  fb:   { ml: { scopes: ["match"], sels: ["home", "draw", "away"] },
+  fb:   { ml: { scopes: ["match", "h1"], sels: ["home", "draw", "away"] },   // h1 = 1. Halbzeit, nur Buecher aus SCOPE_BUECHER
           ah: { scopes: ["match"], sels: ["home", "away"], needsLine: true },
           // 04.10.2026 (1.2.65): KOMBIWETTE — EIN Schein mit mehreren Spielen (je Bein der Sieger 1X2). sel ist immer "combo";
           // die Beine stehen in p.legs (Reihenfolge und Namen des BUCHS — die Engine uebersetzt home/away nie selbst),
@@ -34,6 +34,12 @@ export const ENGINE_MARKETS = {
 // { fb:true, basket:true }). Nennt er keine, gilt der Stand von vor 1.2.64: Fussball und CS2 — eine NEUE Sportart landet so
 // nie bei einem Adapter, der fuer sie nicht gebaut ist (er wuerde sie wie Fussball behandeln und koennte auf dem falschen
 // Markt setzen).
+// ein Abschnitt ausser
+// dem ganzen Spiel geht NUR an Buecher, deren Adapter den Abschnitts-Markt selbst waehlt und prueft. Gemessen 16.12.: efbet, Elabet,
+// Interwetten und pamestoixima lesen p.scope gar nicht — sie haetten eine Halbzeit-Wette auf das ganze Spiel gesetzt. Neues Buch:
+// erst den Adapter bauen, dann hier eintragen.
+export const SCOPE_BUECHER = { h1: { orbitxch: true } };
+
 export function adapterSetzt(adapter, sport) {
   const s = adapter && adapter.sports;
   if (s && typeof s === "object") return s[String(sport)] === true;
@@ -107,6 +113,7 @@ export function validateProposal(p, nowTs, opts) {
     else {
       const scope = p.scope || "match";
       if (mdef.scopes.indexOf(scope) < 0) errs.push("scope '" + scope + "' invalid for " + p.sport + "/" + p.mkt);
+      else if (SCOPE_BUECHER[scope] && SCOPE_BUECHER[scope][String(p.book)] !== true) errs.push("scope '" + scope + "' is not connected at " + String(p.book));
       if (mdef.sels.indexOf(p.sel) < 0) errs.push("sel must be one of " + mdef.sels.join("|"));
       if (mdef.needsLine && _num(p.line) == null) errs.push("line required for " + p.mkt);
       if (!mdef.needsLine && p.line != null) errs.push("line not allowed for " + p.mkt);
