@@ -648,8 +648,27 @@
     } finally { laeuft = false; }
   }
 
+  // — EINZELWETTE NACH UNKLARER ANTWORT: EIN Blick ins Konto (hoechstens
+  // zwei Lese-Abrufe), mit demselben Vergleich wie bei der Kombi: Einsatz gleich, genau die gesendete Quoten-Kennung, nicht vor dem Absenden
+  // eingegangen, Schein aktiv. soll = { einsatz, kennungen:[Quoten-Kennung] }, ab = Uhrzeit des Absendens, konto = aus dem Aufruf davor.
+  // Gewartet wird beim Aufrufer (superbet-content.js, content/superbet-place.js). Rueckgabe: { konto, gelesen, treffer: { ticket, quote } | null }.
+  async function einzelSuchen(soll, ab, konto) {
+    let k = konto || null;
+    if (!k) {
+      const a = await lies(KONTO, null), d = a.ok && a.json && a.json.data && typeof a.json.data === "object" ? a.json.data : null;
+      if (d && /^\d{4,12}$/.test(String(d.userId)) && typeof d.sessionId === "string" && /^[\x21-\x7e]{20,120}$/.test(d.sessionId)) k = { nr: String(d.userId), kennung: d.sessionId };
+    }
+    if (!k) return { konto: null, gelesen: false, treffer: null };
+    const a = await lies(SCHEINE + "/user/" + k.nr + "/tickets?locale=en-GR&count=10", { kennung: k.kennung });
+    const liste = a.ok ? (Array.isArray(a.json) ? a.json : (a.json && Array.isArray(a.json.tickets) ? a.json.tickets : null)) : null;
+    if (!liste) return { konto: a.status === 401 || a.status === 403 ? null : k, gelesen: false, treffer: null };
+    const t = liste.find((x) => passt(x, soll, ab) && String(x.status).toLowerCase() === "active" && /^[A-Za-z0-9-]{6,24}$/.test(String(x.ticketId)));
+    const q = t && Array.isArray(t.events) && t.events[0] && t.events[0].odd ? Number(t.events[0].odd.initialCoefficient || t.events[0].odd.coefficient) : 0;
+    return { konto: k, gelesen: true, treffer: t ? { ticket: String(t.ticketId), quote: q > 1 ? q : null } : null };
+  }
+
   const beschaeftigt = () => laeuft || [...wartend.values()].some((z) => Date.now() - z.start < WARTE_ALT_MS);
-  self.SBKOMBI = { place, nachfragen, laeuft: () => laeuft, beschaeftigt, MARKT, SIEGER, _einzelAus: (ev, L, jetzt) => beinAus(ev, L, jetzt, true), _dez: dez, _zahl: zahl, _plus: plus, _minus: minus, _mal: mal, _durch: durch, _runde: runde, _konfigAus: konfigAus, _steuerStufen: steuerStufen,
+  self.SBKOMBI = { place, nachfragen, einzelSuchen, lehneAb, laeuft: () => laeuft, beschaeftigt, MARKT, SIEGER, _einzelAus: (ev, L, jetzt) => beinAus(ev, L, jetzt, true), _dez: dez, _zahl: zahl, _plus: plus, _minus: minus, _mal: mal, _durch: durch, _runde: runde, _konfigAus: konfigAus, _steuerStufen: steuerStufen,
     _bonusStufen: bonusStufen, _regelnAus: regelnAus, _bonusFaehig: bonusFaehig, _bonusProzent: bonusProzent, _steuerAuf: steuerAuf, _rechne: rechne, _beinAus: beinAus, _baueSchein: baueSchein, _scheinFehler: scheinFehler,
     _angebotText: angebotText, _fehlerText: fehlerText, _klassifiziere: klassifiziere, _passt: passt };
 })();

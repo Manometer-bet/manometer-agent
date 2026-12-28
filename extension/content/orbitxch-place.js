@@ -20,10 +20,11 @@
 // art „lage“ liest Stand der eigenen Orders und das Preisbild in einem Zug. Live und ohne geduld bleibt alles wie in orbit-back-3.
 (() => {
   "use strict";
-  const KERN = "orbit-back-5";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
+  const KERN = "orbit-back-6";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-6: live zur Mindestquote warten, 28.12.2026; -5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
   if (window.__engineOrbit && window.__engineOrbit.kern === KERN) return;
 
   // Wie handleOrbitPlace (background.js): 3 % Provision auf den Netto-Gewinn, Grenzen des Auftragswegs, Orbits Preisleiter.
+  const LIVE_LUFT = 0.02;                 // 28.12.2026: so weit darf der Markt live unter der Mindestquote liegen, damit die Order dort wartet
   const PROVISION = 0.03, MIN_EINSATZ = 7, MAX_EINSATZ = 200;
   const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];
   const LESEN_MS = 8000, SENDEN_MS = 15000, BILD_MS = 5000;
@@ -180,9 +181,10 @@
   // besten Preisen ≥ Limit.
   // 09.12.2026: a.geduld (nur vor dem Anpfiff): ein Back-Preis unter der Mindestquote (oder gar keiner) ist kein Grund zur Absage, die Order darf zur
   // Mindestquote stehen und warten. Alle anderen Pruefungen gelten unveraendert. Zurueck kommen dazu bester Lay-Preis und Tiefe fuer geduldPreis.
+  // a.geduld auch live, aber nur, wenn der Markt hoechstens LIVE_LUFT (2 %) unter der Mindestquote liegt.
+  // Weiter weg oder ohne Back-Preis bleibt es live bei der Absage.
   async function pruefen(a) {
-    const geduld = a.geduld === true;
-    if (geduld && a.live === true) return { fehler: "Orbit: a patient order is pre-match only" };
+    const geduld = a.geduld === true, liveGeduld = geduld && a.live === true;
     const einsatz = Math.round(Number(a.amount) * 100) / 100, minEff = Number(a.minOdds);
     if (!(einsatz >= MIN_EINSATZ)) return { fehler: "Orbit: stake " + einsatz + " € below the Orbit minimum " + MIN_EINSATZ + " €" };
     if (einsatz > MAX_EINSATZ) return { fehler: "Orbit: stake " + einsatz + " € above " + MAX_EINSATZ + " €" };
@@ -210,9 +212,9 @@
     if (!zeile || zeile.locked === true) return { fehler: "Orbit: outcome not offered (" + a.sel + ")" };
     const lb = Array.isArray(zeile.bdatl) ? zeile.bdatl[0] : null, lay = lb && Number(lb.odds) > 1 ? Number(lb.odds) : null;
     const tiefe = [].concat(Array.isArray(zeile.bdatb) ? zeile.bdatb : [], Array.isArray(zeile.bdatl) ? zeile.bdatl : []).reduce((s, x) => s + (x && Number(x.amount) > 0 ? Number(x.amount) : 0), 0);
-    if (!geduld) {
+    if (!geduld || liveGeduld) {
       if (!(roh > 1)) return { fehler: "Orbit: no back price for " + a.sel };
-      if (roh < grenze - 1e-9) return { fehler: "Orbit back " + roh + " (" + eff(roh) + " after commission) below min " + minEff.toFixed(2), odds: eff(roh) };
+      if (liveGeduld ? eff(roh) < minEff * (1 - LIVE_LUFT) - 1e-9 : roh < grenze - 1e-9) return { fehler: "Orbit back " + roh + " (" + eff(roh) + " after commission) below min " + minEff.toFixed(2), odds: eff(roh) };
     }
     return { grenze, roh: roh > 1 ? roh : null, einsatz, lay, tiefe: Math.round(tiefe) };
   }
@@ -323,7 +325,7 @@
     if (a.art === "storno" && /^\d{5,15}$/.test(String(a.offerId || ""))) return storno(a);
     if (a.art === "lage" && /^\d{5,15}$/.test(String(a.eventId || "")) && /^\d{1,12}$/.test(String(a.selectionId || ""))) return lage(a);
     if (a.art !== "setzen") return Promise.resolve({ ok: false, grund: "order type or number unknown" });
-    if (a.geduld != null && !(a.geduld === true && a.live !== true && (a.stufe === "besser" || a.stufe === "markt"))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: patient order unclear (pre-match, stage besser or markt) — nothing sent" });
+    if (a.geduld != null && !(a.geduld === true && (a.stufe === "markt" || (a.stufe === "besser" && a.live !== true)))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: patient order unclear (stage markt; besser only pre-match) — nothing sent" });
     if (!/^[A-Za-z0-9_.:-]{6,140}$/.test(String(a.auftragId == null ? "" : a.auftragId))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: order number missing — nothing sent" });
     if (!/^\d{5,15}$/.test(String(a.eventId || "")) || !/^\d{1,12}$/.test(String(a.selectionId || ""))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: game or selection number unreadable — nothing sent" });
     if (!(a.sport == null || a.sport === "fb" || Object.prototype.hasOwnProperty.call(ZWEIWEG, String(a.sport)))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: sport " + String(a.sport).slice(0, 12) + " unknown in this page script — nothing sent" });

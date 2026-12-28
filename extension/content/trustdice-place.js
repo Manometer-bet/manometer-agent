@@ -215,7 +215,7 @@
         return { status: "placed", odds, ticket: acc.bet_id || null, betBtc: isFiat ? null : sum, stake: sum, cur: cur || "BTC", note: "BetBy accepted (" + (cur || "BTC") + (attempt ? ", nach Session-Refresh" : "") + ")" };
       }
       const err = (j && j.error && j.error[0] && j.error[0].message) || ("HTTP " + res.status);
-      if (j && Array.isArray(j.error) && j.error.length) return { status: "blocked", odds, reason: "TrustDice rejected: " + err };
+      if (j && Array.isArray(j.error) && j.error.length && res.status < 500) return { status: "blocked", odds, reason: "TrustDice rejected: " + err };
       // HTTP 401 = Session-Autorisierung abgelaufen. 1) mit erkannter Konto-Währung auffrischen; 2) falls
       // immer noch 401, EINMAL mit der ANDEREN Währung (EUR↔BTC) — deckt eine falsche Auto-Erkennung ab
       // (genau der Fall EUR-Konto vs. hart-BTC). Erst danach blocked.
@@ -473,7 +473,7 @@
       stakeInput: describeEl(findStakeInput()), placeButton: describeEl(findPlaceButton())
     });
   }
-  async function placeViaDom(msg, d) {
+  async function placeViaDom(msg, d, spur) {
     const tip = msg.tip, want = d.odds[tip];
     const btn = await waitFor(() => findOddButton(want, d.odds), { timeout: 6000 });
     if (!btn) { dumpDomDiagnostics(d.odds); return { domUnavailable: true }; }
@@ -506,14 +506,12 @@
     if (!place) { dumpDomDiagnostics(d.odds); return { status: "uncertain", odds: want, reason: "Stake entered but no place button found — please confirm in the TrustDice betslip. Locked (no re-bet)." }; }
     const hadStake = !!findStakeInput();
     dbg("BetBy DOM: clicking place", describeEl(place));
+    // 25.12.2026 (Audit 2.3): Ab hier kann die Wette beim Buch sein. „spur“ merkt sich den Klick (siehe place); danach wird nur gewartet, kein zweiter Klick.
+    if (spur) spur.geklickt = true;
     realClick(place);
     const slipCleared = () => hadStake && !findStakeInput();
     const done = () => slipCleared() || successToast();
-    await waitFor(done, { timeout: 4000 });
-    if (!done()) {
-      const c2 = findPlaceButton();
-      if (c2 && c2 !== place) { dbg("BetBy DOM: clicking confirmation (step 2)", describeEl(c2)); realClick(c2); await waitFor(done, { timeout: 5000 }); }
-    }
+    await waitFor(done, { timeout: 25000 });
     if (done()) {
       dbg("Bet confirmed (BetBy DOM)", {});
       // ECHTE Fill-Quote: BetBy-Quote kann zwischen Lesen und Klick (~30 s) driften. Live neu abrufen und
@@ -574,8 +572,13 @@
     if (is1x2) {
       const dd = d || { odds: { [msg.tip]: odds }, hasMarket: true };
       let r = null;
-      try { r = await placeViaDom({ tip: msg.tip, amount: msg.amount, minOdds: msg.minOdds, amountBtc: msg.amountBtc, amountEur: msg.amount, rate: msg.rate, eventId }, dd); }
-      catch (e) { dbg("placeViaDom Ausnahme", e); r = null; }
+      const spur = { geklickt: false };
+      try { r = await placeViaDom({ tip: msg.tip, amount: msg.amount, minOdds: msg.minOdds, amountBtc: msg.amountBtc, amountEur: msg.amount, rate: msg.rate, eventId }, dd, spur); }
+      catch (e) {
+        dbg("placeViaDom Ausnahme", e); r = null;
+        // 25.12.2026 (Audit 2.3): Fehler NACH dem Klick — hier lief der Ersatzweg unten an, das waere eine zweite Wette gewesen.
+        if (spur.geklickt) return { status: "uncertain", odds, reason: "error after clicking place — POSSIBLY placed, check bet history: " + String((e && e.message) || e).slice(0, 160) };
+      }
       if (r && !r.domUnavailable) return r;   // placed / uncertain / blocked vom Widget → so zurückgeben
       dbg("Widget-Button nicht auffindbar — letzter Versuch über den API-POST");
       return await send({ eventId, marketId, specifiers, outcomeId, odds, amountBtc: msg.amountBtc, amountEur: msg.amount, minOdds: msg.minOdds, rate: msg.rate });

@@ -430,25 +430,8 @@
     const slipCleared = () => hadStake && !findStakeInput() && !findPlaceButton();
     const done = () => LAST_TICKET || slipCleared() || successToast();
     // 01.11.2026: Live prüft das Buch die Wette erst nach einer Wartezeit. Ein zweiter Klick oder Enter wäre in dieser Zeit eine zweite Wette, also hier nur warten. Kommt nichts, bleibt es „uncertain“.
-    if (live) await waitFor(done, { timeout: 25000 });
-    else await waitFor(done, { timeout: 3000 });
-    if (!live && !done()) {
-      const c2 = findPlaceButton();
-      if (c2 && c2 !== place) c2.click();
-      await waitFor(done, { timeout: 5000 });
-    }
-    if (!live && !done()) {
-      // Dritter Weg: Enter im Einsatzfeld (Standard-Submit vieler Scheine). Erreicht diesen Punkt
-      // nur, wenn beide Klicks nachweislich NICHTS ausgeloest haben — kein Doppel-Risiko.
-      try {
-        const si = findStakeInput();
-        if (si) {
-          si.focus();
-          for (const t of ["keydown", "keypress", "keyup"]) si.dispatchEvent(new KeyboardEvent(t, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        }
-      } catch (_) {}
-      await waitFor(done, { timeout: 4000 });
-    }
+    // gilt jetzt auch vor dem Spiel. Der zweite Klick nach 3 s und das Enter danach sind weg.
+    await waitFor(done, { timeout: 25000 });
     // FAIL-CLOSED AUDIT: the ItemID actually SENT by the widget must be our target.
     const sent = LAST_TICKET_SENT;
     if (targetItemId && sent && sent.itemId != null && String(sent.itemId) !== String(targetItemId)) {

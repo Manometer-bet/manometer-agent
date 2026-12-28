@@ -5,8 +5,8 @@
 //
 // Bestätigung (zwei Stufen, nie fälschlich „placed" = Phantom-Bet-Schutz):
 //   1) submitTicket-Verdikt: {code:0, data:{ticketId, status:"approved"}} → placed (Server hat bestätigt).
-//   2) Read-back: fehlt ein klares Verdikt (Verbindung abgerissen o. ä.), wird die Ticket-Liste
-//      gelesen und geprüft, ob das Ticket / das Event dort auftaucht. Nur dann placed, sonst uncertain.
+//   2) Fehlt ein klares Verdikt (Verbindung abgerissen, Serverfehler …), liest SBKOMBI.einzelSuchen das Konto: genau dieser Schein
+//      (Einsatz + Quoten-Kennung, nach dem Absenden) → placed, sonst uncertain. (Seit 25.12.2026; der fruehere Read-back konnte nie bestaetigen.)
 // HAR-verifiziert 01.09.2026, LIVE-Platzierung bewiesen 02.09.2026.
 (() => {
   "use strict";
@@ -16,7 +16,6 @@
 
   const BET_API = "https://api.web.production.betler.superbet.gr";
   const SUBMIT = BET_API + "/legacy-web/betting/submitTicket?clientSourceType=Desktop_new";
-  const TICKETS = "https://prod-superbet-betting.freetls.fastly.net/tickets/presentation-api/v3/SB_GR/user";
 
   function uuid() {
     try { return crypto.randomUUID(); } catch (_) {}
@@ -38,77 +37,76 @@
     try { const m = String(document.cookie).match(/device[_-]?id=([^;]+)/i); if (m) { const v = decodeURIComponent(m[1]); if (rx.test(v)) return v.match(rx)[0]; } } catch (_) {}
     return uuid();
   }
-  // userId für den Read-back: aus localStorage/Cookie (Superbet legt die Profil-/Auth-ID ab). Best effort.
-  function userId() {
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i) || "";
-        if (!/user|profile|account|auth|session/i.test(k)) continue;
-        const raw = String(localStorage.getItem(k) || "");
-        let m = raw.match(/"(?:userId|user_id|id|customerId|clientId)"\s*:\s*"?(\d{4,})"?/i);
-        if (m) return m[1];
+  const melde = () => { try { chrome.runtime.sendMessage({ cmd: "sbNachlesen" }).catch(() => {}); } catch (_) {} };   // haelt den Service Worker der Engine wach, solange nachgelesen wird
+  // 25.12.2026 (Audit 2.1 + 2.4) — NACH DEM ABSENDEN ZAEHLT DAS KONTO. Bisher galt jede Serverfehler-Antwort (HTTP 5xx) als „nicht gesetzt“,
+  // die Wette wurde freigegeben und ein zweites Mal gesendet. Jetzt: sauberes Ja → gesetzt, saubere Absage → nicht gesetzt, ALLES andere
+  // (Verbindung weg, 408/5xx, unlesbar, „Schein in Arbeit“) → im Konto nachlesen; steht der Schein dort → gesetzt, sonst „unklar“ (die Wette
+  // bleibt gesperrt). Ein zweites Mal gesendet wird hier nie.
+  // autoAcceptChanges geht nicht mehr mit: die Seite sendet es nur, wenn „Aenderungen annehmen“ eingeschaltet ist. Gemessen 05.10.2026: 2 von
+  // 125 Scheinen lagen dadurch UNTER der Mindestquote. Aendert sich der Preis, sagt das Buch jetzt ab, und der naechste Lauf prueft neu.
+  const NACHLESEN_MS = 3000, NACHLESEN_MAX = 4, NACHLESEN_ARBEIT_MAX = 7;
+  async function unklar(grund, item, einsatz, start, laeufe) {
+    const K = (typeof SBKOMBI !== "undefined") ? SBKOMBI : null, quote = Number(item.value) || null;
+    let konto = null, gelesen = 0;
+    if (K && typeof K.einzelSuchen === "function") {
+      for (let i = 0; i < laeufe; i++) {
+        await new Promise((r) => setTimeout(r, NACHLESEN_MS));
+        melde("Superbet: Antwort unklar, lese im Konto nach", { grund, lauf: i + 1 });
+        let a = null;
+        try { a = await K.einzelSuchen({ einsatz, kennungen: [String(item.oddUuid)] }, start, konto); } catch (_) { a = null; }
+        if (!a) continue;
+        konto = a.konto; if (a.gelesen) gelesen++;
+        if (a.treffer) return { status: "placed", odds: a.treffer.quote || quote, ticket: a.treffer.ticket, verified: true, note: "im Konto bestätigt (" + grund + ")" };
       }
-    } catch (_) {}
-    try { const m = String(document.cookie).match(/(?:userId|user_id|customerId)=(\d{4,})/i); if (m) return m[1]; } catch (_) {}
-    return null;
-  }
-
-  // Read-back: taucht das Ticket (oder das Event) in der eigenen Ticket-Liste auf? Tolerant: findet es
-  // sich nicht / geht der Abruf nicht, bleibt es „nicht bestätigt" (nie fälschlich placed).
-  async function readback(ident, ticketId) {
-    const uid = userId();
-    if (!uid) return { ok: false, why: "keine userId" };
-    try {
-      const r = await fetch(`${TICKETS}/${uid}/tickets?ticketStatus=ALL&pageSize=20`, { credentials: "include", cache: "no-store" });
-      if (!r.ok) return { ok: false, why: "HTTP " + r.status };
-      const txt = await r.text();
-      const hit = (ticketId && txt.indexOf(String(ticketId)) >= 0) ||
-        (ident && ident.eventId && txt.indexOf(String(ident.eventId)) >= 0) ||
-        (ident && ident.betradarId && ident.betradarId.length > 3 && txt.indexOf(String(ident.betradarId)) >= 0);
-      return { ok: !!hit, why: hit ? "gefunden" : "nicht in Liste" };
-    } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+    }
+    return { status: "uncertain", reason: "superbet: " + grund + (gelesen ? " — im Konto steht bisher kein passender Schein, bitte prüfen" : " — Konto nicht lesbar, bitte im Konto prüfen"), odds: quote };
   }
 
   async function place(msg) {
     const item = msg.item;
     if (!item || !item.oddUuid) return { status: "blocked", reason: "superbet: unvollständiges Ticket-Item" };
-    const dev = deviceId();
+    const dev = deviceId(), einsatz = Number(msg.total) || 0;
     const body = {
-      ticketOnline: "online", total: Number(msg.total) || 0, betType: "prematch", combs: "",
+      ticketOnline: "online", total: einsatz, betType: "prematch", combs: "",
       items: [item], clientSourceType: "Desktop_new", paymentBonusType: 1, locale: "en-GR",
       requestDetails: { deviceId: dev }, geoLocation: "develop", deviceIdentifier: dev,
-      autoAcceptChanges: "1", ticketUuid: uuid(),
+      ticketUuid: uuid(),
     };
+    const start = Date.now();
     let r;
     try {
       r = await fetch(SUBMIT, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     } catch (e) {
-      // Anfrage evtl. schon raus, als die Verbindung abriss → Read-back entscheidet, sonst uncertain.
-      const rb = await readback(msg.ident, null);
-      if (rb.ok) return { status: "placed", odds: Number(item.value) || null, note: "per Read-back bestätigt (POST-Verbindung abgerissen)" };
-      return { status: "uncertain", reason: "superbet: Verbindung beim Absenden abgerissen (im Konto prüfen): " + String((e && e.message) || e), odds: Number(item.value) || null };
+      // Anfrage evtl. schon raus, als die Verbindung abriss → das Konto entscheidet, nie „nicht gesetzt“.
+      return await unklar("Verbindung beim Absenden abgerissen (" + String((e && e.message) || e).slice(0, 120) + ")", item, einsatz, start, NACHLESEN_MAX);
     }
     if (r.status === 401 || r.status === 403) return { status: "blocked", reason: "superbet: nicht angemeldet (HTTP " + r.status + ") — auf superbet.gr einloggen" };
     let j = null; try { j = await r.json(); } catch (_) {}
-    if (j && j.code === 0 && j.data && j.data.ticketId) {
-      const d = j.data;
-      const fill = Number(d.sumCoefficient) || Number(item.value) || null;
-      const approved = String(d.status || "").toLowerCase() === "approved";
-      // Zusätzliche Sicherheit: Read-back bestätigt das Ticket unabhängig vom POST-Verdikt.
-      let note = approved ? undefined : ("Status: " + d.status + " — im Konto prüfen");
-      try { const rb = await readback(msg.ident, d.ticketId); if (!rb.ok && !note) note = "Ticket vergeben, per Read-back (noch) nicht bestätigt (" + rb.why + ")"; } catch (_) {}
-      return { status: "placed", odds: fill, ticket: String(d.ticketId), note };
+    if (!j || typeof j !== "object") j = null;
+    // Gegenangebot (anderer Preis oder Einsatz): nichts ist gesetzt, solange es niemand annimmt. Hier wird immer abgelehnt.
+    if (j && j.negotiationData && typeof j.negotiationData === "object") {
+      const K = (typeof SBKOMBI !== "undefined") ? SBKOMBI : null;
+      try { if (K && typeof K.lehneAb === "function") await K.lehneAb(j.ticketData != null && j.ticketData !== "" ? j.ticketData : null); } catch (_) {}
+      let was = ""; try { was = K._angebotText(j.negotiationData, { einsatz, spiele: [String(item.eventId)] }); } catch (_) {}
+      return { status: "blocked", reason: "superbet: Gegenangebot des Buchs" + (was ? " (" + was + ")" : "") + " — nicht angenommen, nichts gesetzt", odds: Number(item.value) || null };
     }
-    if (!r.ok || (j && j.code != null && j.code !== 0)) {
+    if (j && j.code === 0 && j.error !== true && j.data && j.data.ticketId) {
+      // Status und gebuchte Quote stehen in data.ticketData (Mitschnitte 01.09.); direkt in data fehlen sie.
+      const d = j.data, td = d.ticketData && typeof d.ticketData === "object" ? d.ticketData : d, stand = String(td.status == null ? "" : td.status).toLowerCase();
+      return { status: "placed", odds: Number(td.sumCoefficient) || Number(item.value) || null, ticket: String(d.ticketId), note: (stand === "approved" || stand === "active") ? undefined : ("Status: " + (stand || "nicht genannt") + " — im Konto prüfen") };
+    }
+    const kode = j ? String(j.code == null ? "" : j.code) + " " + String(j.errorCode == null ? "" : j.errorCode) : "";
+    if (/TICKETINPROGRESS/i.test(kode)) return await unklar("das Buch bearbeitet den Schein noch", item, einsatz, start, NACHLESEN_ARBEIT_MAX);
+    if (r.status === 408 || r.status >= 500) return await unklar("Serverfehler nach dem Absenden (HTTP " + r.status + ")", item, einsatz, start, NACHLESEN_MAX);
+    if (!r.ok || (j && (j.error === true || (j.code != null && j.code !== 0)))) {
+      // Echte Meldung bevorzugen; wenn error nur `true` ist (Superbet liefert Boolean), den vollen Body dumpen.
       let m = j && (j.message || (typeof j.error === "string" && j.error) || (j.data && (j.data.message || j.data.reason)) || (Array.isArray(j.errors) && j.errors.map((x) => (x && (x.message || x.code)) || x).join("; ")));
       if (!m || typeof m !== "string") m = j ? JSON.stringify(j) : "";
       const reason = "HTTP " + r.status + (j && j.code != null ? " · code " + j.code : "") + (m ? " · " + m : "");
       return { status: "blocked", reason: "superbet: " + reason.slice(0, 400), odds: Number(item.value) || null };
     }
-    // POST war raus, aber kein klares Verdikt → Read-back, sonst uncertain (nie fälschlich placed).
-    const rb = await readback(msg.ident, null);
-    if (rb.ok) return { status: "placed", odds: Number(item.value) || null, note: "per Read-back bestätigt (kein klares POST-Verdikt)" };
-    return { status: "uncertain", reason: "superbet: kein eindeutiges Verdikt (im Konto prüfen)", odds: Number(item.value) || null };
+    // POST war raus, aber kein klares Verdikt → das Konto entscheidet (nie fälschlich „placed“, nie „nicht gesetzt“).
+    return await unklar("kein eindeutiges Verdikt (HTTP " + r.status + ")", item, einsatz, start, NACHLESEN_MAX);
   }
 
   // 1.2.71 (05.10.2026) — KOMBIWETTE: der ganze Ablauf steht in content/superbet-kombi.js (SBKOMBI; byte-gleich mit
