@@ -24,7 +24,7 @@ The bridge is a small document store between the Agent and the operator, on the 
 - `ts, executorId, instanz, engineVersion, zweiteKopie, on, booksActive, cfgOk, cfgReason` (`instanz` is a random id of this copy, so that two browsers on one account add up instead of overwriting each other)
 - `bookStatus` for all adapters: `{ ready, detail }`
 - `balances` for active bookmakers with a balance check (Fonbet, Fonbet.gr, MyStake, Jackbit, Interwetten, TrustDice, Stoiximan, Superbet, Elabet, efbet): `{ saldo, bonus, hold, cur, ts }`
-- `receipts`, the last 300: `ts, proposalId, executorId, engineVersion, book, sport, mkt, scope, sel, line, bookEventId, status, stakeEur, wantStake, partial, minOdds, fillOdds, ticket, verified, note, cur, reason, latencyMs`
+- `receipts`, the last 300 plus every bet of the current day (UTC) that was placed or is uncertain: `ts, proposalId, executorId, engineVersion, book, sport, mkt, scope, sel, line, bookEventId, status, stakeEur, wantStake, partial, minOdds, fillOdds, ticket, verified, note, cur, reason, latencyMs`
 
 `POST /api/doc/enginelog-<channel>`: the local log, up to 800 lines: `ts, executorId, name, engineVersion, n, log[{ t, msg }]`.
 
