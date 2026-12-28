@@ -286,7 +286,7 @@ async function pushStatus(b, cfgState, force) {
 
 // ---- Haupt-Tick ------------------------------------------------------------------------------------
 let _busy = false;
-const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, venue } eines langen Auftrags, der nebenher laeuft (geduldige Orbit-Order)
+const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, venue, live, weg } eines langen Auftrags, der nebenher laeuft (geduldige Orbit-Order)
 const LANGE_MAX = 3;
 const _retryAt = {};                 // proposalId -> fruehester naechster Versuch (ms)
 const _rejected = {};                // proposalId -> schon einmal als ungueltig gemeldet
@@ -306,7 +306,11 @@ async function vorgabenHolen(b) {
   _cfgHolt = true; _cfgHolTs = Date.now();
   try {
     let st, netz = false;
-    try { st = await fetchConfig(b); } catch (e) { netz = true; st = { ok: false, reason: "bridge not reachable: " + String((e && e.message) || e) }; }
+    try { st = await fetchConfig(b); } catch (e) {
+      // 25.12.2026 (Audit 5.2): 401 heißt, der Zugang wurde im Konto getauscht („Replace my link“). Das ist keine Netzstörung, also ohne Gnadenfrist und mit klarer Ansage.
+      const weg = !!b.bridgeKey && /^HTTP 401$/.test(String(e && e.message));
+      netz = !weg; st = { ok: false, reason: weg ? "the access of this agent was replaced. Download the agent again in your account" : "bridge not reachable: " + String((e && e.message) || e) };
+    }
     if (st.ok) _cfgOkTs = Date.now();
     if (!(netz && _cfgState && _cfgState.ok && Date.now() - _cfgOkTs < VORGABEN_GNADE_MS)) _cfgState = st;
     await store.set("engineCfgState", _cfgState);
@@ -384,7 +388,7 @@ async function nachlesenAlle(b, loc) {
         Object.assign(r, aenderung);
         aus.push({ r, vorher });
       }
-      if (aus.length) { while (hist.length > 300) hist.shift(); await store.set("engineReceipts", hist); }
+      if (aus.length) await store.set("engineReceipts", CORE.belegeKuerzen(hist, Date.now()));
       return aus;
     });
     if (!neu.length) return;
@@ -417,8 +421,7 @@ async function abgelaufenMelden(b, p, grund) {
     const hist = (await store.get("engineReceipts", [])) || [];
     if (hist.some((r) => r && r.proposalId === p.proposalId)) return false;
     hist.push(CORE.buildReceipt(p, { reason: "not picked up in time: " + grund }, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: "failed", stakeEur: null, latencyMs: 0, threw: false }));
-    while (hist.length > 300) hist.shift();
-    await store.set("engineReceipts", hist);
+    await store.set("engineReceipts", CORE.belegeKuerzen(hist, Date.now()));
     return true;
   });
   if (dazu) statusNebenbei(b, true);
@@ -444,6 +447,9 @@ async function tick() {
       if (j && Array.isArray(j.liste)) { list = j.liste; _vorschlagStand = String(j.stand || ""); _bridgeHielt = true; } else list = j;   // Dienst ohne langes Warten: die blanke Liste wie bisher
     } catch (e) { await einmalMelden("fetch failed: " + String((e && e.message) || e)); return; }
     if (!Array.isArray(list)) return;
+    // 28.12.2026: Eine laufende Order, deren Vorschlag nicht mehr in der frischen Liste steht, hat der Betreiber zurückgezogen (bot-sidebar.js orbitWacht, z. B. weil die Fair-Quote gestiegen ist).
+    // Der Adapter fragt das über ctx.zurueckgezogen ab. Nur eine gültige Antwort zählt; ein Netzfehler zieht nichts zurück.
+    for (const id of Object.keys(_lange)) if (_lange[id] && !_lange[id].weg && !list.some((x) => x && x.proposalId === id)) _lange[id].weg = Date.now();
     // Während des Wartens kann der Betreiber die App ausgeschaltet oder Bücher abgewählt haben, und die Vorgaben können neu sein. Es gilt, was JETZT steht.
     loc = await local();
     const cfgJetzt = _cfgState || { ok: false };
@@ -523,7 +529,8 @@ async function tick() {
       // 09.12.2026: Ein langer Auftrag (Orbit vor dem Anpfiff: die Order steht bis zu ~3 min und wartet auf einen besseren Preis) laeuft nebenher, die
       // anderen Buecher warten nicht darauf. Hoechstens LANGE_MAX zugleich; darueber bleibt der Vorschlag liegen und kommt im naechsten Takt wieder.
       const lang = typeof adapter.lange === "function" && adapter.lange(p) === true;
-      if (lang && Object.keys(_lange).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + Object.keys(_lange).length + " patient orders running"); } continue; }
+      // 28.12.2026: Live zählt für sich, drei wartende Orders vor dem Anpfiff halten keine Live-Order auf.
+      if (lang && Object.keys(_lange).filter((k) => _lange[k] && _lange[k].live === (p.live === true)).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + LANGE_MAX + " patient orders running"); } continue; }
       // 31.10.2026: Laufen zwei Kopien dieses Agents, setzt nur die erste (bridge.js /api/claim). Ohne Antwort wird nicht gesetzt: Der Vorschlag kommt beim nächsten Takt wieder.
       const anspruch = await bridgeAnspruch(b, p.proposalId);
       if (!anspruch.ok) {
@@ -534,7 +541,7 @@ async function tick() {
       const versuchVorher = versuche[venue];
       await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
       if (lang) {
-        _lange[p.proposalId] = { ts: Date.now(), stake, venue };
+        _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0 };
         await log("patient order at " + venue + " runs alongside: " + p.proposalId);
         setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { delete _lange[p.proposalId]; });
       } else await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher);
@@ -549,7 +556,7 @@ async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher) {
   let res = null, threw = false;
   // Venue EXPLIZIT mitgeben: mystake/jackbit teilen sich ein Modul, dessen interne _brand-Variable
   // sonst dauerhaft "mystake" bleibt — jede Jackbit-Platzierung lief auf mystake.com (Fund 30.07.).
-  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue })); }
+  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue, zurueckgezogen: () => !!(_lange[p.proposalId] && _lange[p.proposalId].weg) })); }
   catch (e) { threw = true; res = { reason: String((e && e.message) || e) }; await log("exception while placing (stays locked): " + res.reason); }
 
   const status = CORE.receiptStatus(res, threw);
@@ -567,8 +574,8 @@ async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher) {
   const receipt = CORE.buildReceipt(p, res, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status, stakeEur: stake, latencyMs: Date.now() - t0, threw });
   await nacheinander(async () => {
     const hist = (await store.get("engineReceipts", [])) || [];
-    hist.push(receipt); while (hist.length > 300) hist.shift();
-    await store.set("engineReceipts", hist);
+    hist.push(receipt);
+    await store.set("engineReceipts", CORE.belegeKuerzen(hist, Date.now()));
   });
   await log(`${status}: ${p.mkt}${p.line != null ? " " + p.line : ""} ${p.sel} @ ${p.book} · ${receipt.stakeEur != null ? receipt.stakeEur : stake} €${receipt.partial ? " statt " + receipt.wantStake + " €" : ""} (Floor ${p.minOdds})` + (receipt.fillOdds ? ` · Fill ${receipt.fillOdds}` : "") + (receipt.reason ? ` · ${receipt.reason}` : ""));
   statusNebenbei(b, true);                              // Ergebnis sofort nach oben melden
@@ -625,7 +632,8 @@ chrome.runtime.onMessage.addListener((msg, _s, reply) => {
         log: (await store.get("engineLog", [])) || [], receipts: (await store.get("engineReceipts", [])) || [],
         fired: await lockState(),
       });
-    } else if (msg && msg.cmd === "engineSetLimits") { const v = CORE.limitsNorm(msg.limits); await store.set("engineLimits", v); await log("Own limits changed: per bet " + (v.maxBet || "—") + " · per day " + (v.maxDay || "—")); reply({ ok: true, limits: v }); }
+    } else if (msg && msg.cmd === "engineSetLimits" && !CORE.limitsLesbar(msg.limits)) { reply({ ok: false, fehler: "zahl" }); }
+    else if (msg && msg.cmd === "engineSetLimits") { const v = CORE.limitsNorm(msg.limits); await store.set("engineLimits", v); await log("Own limits changed: per bet " + (v.maxBet || "—") + " · per day " + (v.maxDay || "—")); reply({ ok: true, limits: v }); }
     else if (msg && msg.cmd === "engineSetKonto") { await store.set("engineKontoFreigabe", msg.on === true); await log("Account reading " + (msg.on === true ? "switched on" : "switched off") + " by the account holder"); if (msg.on === true) _kontoTs = 0; reply({ ok: true }); }
     else if (msg && msg.cmd === "engineKontoStatus") { const st = (await store.get("engineKontoStand", {})) || {}, kurz = {}; for (const k of Object.keys(st)) kurz[k] = { ts: st[k].ts, voll: !!st[k].voll, fehler: st[k].fehler || null, n: st[k].n || 0 }; reply({ on: (await store.get("engineKontoFreigabe", false)) === true, stand: kurz }); }
     else if (msg && msg.cmd === "engineSetLocal") { await setLocal({ on: !!msg.on, books: msg.books }); await log("Settings changed: " + (msg.on ? "ON" : "OFF") + " · bookmakers: " + ((msg.books || []).join(", ") || "keine")); await tick(); reply({ ok: true }); }

@@ -235,8 +235,16 @@ export function pauseRest(p, wahl, letzteTs, nowTs) {
   return Math.max(0, t + s * 1000 - nowTs);
 }
 // eigeneGrenze: Zwei Zahlen, die nur auf diesem Rechner stehen. Niemand sonst kann sie ändern; leer = keine Grenze.
+// 25.12.2026 (Audit 2.6): „10,50“ mit Komma ist eine Zahl. Vorher wurde daraus still „keine Grenze“, gemeldet wurde „Gespeichert“.
+// Tausender wie auf der Website (setzwahl-core.js zahlVon): „1.000“ sind tausend.
+const grenzZahl = (x) => { if (typeof x !== "string") return Number(x); let s = x.replace(/[\s€]/g, ""); if (/^[1-9]\d{0,2}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, ""); else if (/^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(s)) s = s.replace(/,/g, ""); return Number(s.replace(",", ".")); };
+// true, wenn jede Eingabe leer oder eine Zahl über 0 ist. Alles andere wird nicht gespeichert, die alte Grenze bleibt.
+export function limitsLesbar(l) {
+  const gut = (x) => x == null || (typeof x === "string" && !x.trim()) || (isFinite(grenzZahl(x)) && grenzZahl(x) > 0);
+  return !!l && typeof l === "object" && gut(l.maxBet) && gut(l.maxDay);
+}
 export function limitsNorm(l) {
-  const z = (x) => { const n = Number(x); return n > 0 && isFinite(n) ? Math.round(n * 100) / 100 : null; };
+  const z = (x) => { const n = grenzZahl(x); return n > 0 && isFinite(n) ? Math.round(n * 100) / 100 : null; };
   return { maxBet: z(l && l.maxBet), maxDay: z(l && l.maxDay) };
 }
 export function eigeneGrenze(stake, limits, heute) {
@@ -244,6 +252,14 @@ export function eigeneGrenze(stake, limits, heute) {
   const s = l.maxBet != null && stake > l.maxBet ? l.maxBet : stake;
   if (l.maxDay != null && (Number(heute) || 0) + s > l.maxDay + 1e-9) return { fehler: "your own daily limit (" + l.maxDay + " €) would be exceeded" };
   return { stake: s };
+}
+// 25.12.2026 (Audit 2.7): Gemerkt werden die letzten max Quittungen UND jede heute gesetzte oder unklare Wette. Vorher fielen gesetzte Wetten heraus, sobald genug andere
+// Quittungen (abgelehnt, abgelaufen) nachkamen — die Tagesgrenze zählte sie dann nicht mehr.
+export function belegeKuerzen(receipts, nowTs, max) {
+  const l = receipts || [], n = max || 300;
+  if (l.length <= n) return l;
+  const tag = new Date(nowTs).toISOString().slice(0, 10), heute = (r) => r && (r.status === "placed" || r.status === "uncertain") && r.ts && new Date(r.ts).toISOString().slice(0, 10) === tag;
+  return l.slice(0, l.length - n).filter(heute).concat(l.slice(l.length - n));
 }
 export function heuteGesetzt(receipts, nowTs) {
   const tag = new Date(nowTs).toISOString().slice(0, 10);

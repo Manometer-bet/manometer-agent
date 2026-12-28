@@ -129,6 +129,7 @@ async function limitsSpeichern() {
   _limitsAktiv = true;
   const r = await send({ cmd: "engineSetLimits", limits: { maxBet: $("limBet").value, maxDay: $("limDay").value } });
   _limitsAktiv = false;
+  if (r && r.fehler) { $("limMsg").textContent = t("Nicht gespeichert: Bitte eine Zahl über 0 eingeben, z. B. 10,50. Leer = keine Grenze.", "Not saved: Please enter a number above 0, for example 10.50. Empty = no limit."); return; }
   if (r && r.limits) { $("limMsg").textContent = t("Gespeichert.", "Saved."); limitsAnzeigen(r.limits); setTimeout(() => { $("limMsg").textContent = ""; }, 2500); }
 }
 if ($("limSave")) $("limSave").onclick = limitsSpeichern;
