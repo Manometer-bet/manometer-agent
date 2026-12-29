@@ -80,6 +80,7 @@ function standAus(grund) {
   if (grund && /not logged in/i.test(grund)) standSetzen(false, "betonline: signed out — sign in at " + SEITE);
   else if (grund && /Cloudflare/i.test(grund)) standSetzen(false, "betonline: open the tab and confirm the Cloudflare check once");
 }
+let _neuGeladenFuer = 0;   // Ablauf der Sitzung, fuer die der Tab schon neu geladen wurde
 export function arm() { /* nichts vorzuwaermen — die Sitzung lebt in der Seite */ }
 export function status() {
   if (!_stand.ts || Date.now() - _stand.ts > STAND_MS) return { ready: false, detail: "betonline: login not checked yet — keep " + SEITE + " open and signed in" };
@@ -98,6 +99,8 @@ export async function balance() {
     const frist = setTimeout(() => fertig({ error: "tab did not answer in time" }), KONTO_FRIST_MS);
     sendTab(tab.id, { cmd: "boAuth" }).then((v) => { clearTimeout(frist); fertig(v); });
   });
+  // 29.12.2026: Sitzung abgelaufen → den Tab EINMAL neu laden, nie den Tab, der gerade vorn ist. Ob das Neuladen die Sitzung erneuert, ist nicht gemessen; hilft es nicht, bleibt „signed out“ und der Kontoinhaber meldet sich neu an.
+  if (r && r.abgelaufen && r.abgelaufen !== _neuGeladenFuer && !tab.active) { _neuGeladenFuer = r.abgelaufen; try { chrome.tabs.reload(tab.id, {}, () => { void chrome.runtime.lastError; }); } catch (_) {} }
   if (!r || r.ok !== true || r.loggedIn !== true) { standSetzen(false, /not logged in/i.test(String(r && r.fehler)) ? "betonline: signed out — sign in at " + SEITE : "betonline: login check failed"); return null; }
   const zahl = (x) => (typeof x === "number" && isFinite(x) ? x : null), saldo = zahl(r.saldo);
   standSetzen(true, "signed in" + (saldo != null ? " · " + saldo.toFixed(2) + " USD (assumed)" : ""));

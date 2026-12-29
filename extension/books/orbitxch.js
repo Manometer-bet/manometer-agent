@@ -26,7 +26,7 @@
 
 const ORIGIN = "https://orbitxch.com", ORIGIN_WWW = "https://www.orbitxch.com";
 const TAB_MUSTER = [ORIGIN + "/*", ORIGIN_WWW + "/*"];
-const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-6";    // KERN wie im Script (1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
+const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-7";    // KERN wie im Script (1.2.97: -7 = Aufschlag-Order; 1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
 const PROVISION = 0.03;                                                // Orbit: 3 % auf den Netto-Gewinn (wie ORBIT_PROVISION im Operator)
 const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit minBetSize 7 €; 200 € = Grenze des Auftragswegs beim Operator
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
@@ -41,6 +41,7 @@ const GEDULD_RESERVE_MS = 8000, VOR_ANPFIFF_MS = 60000, FALL_STUFEN = 2, LAGE_FE
 //. AUFSCHLAG_ZUERST = der Ablauf vom 09.12. (erst 2–5 % ueber dem Markt, dann zur Mindestquote); false = gleich zur Mindestquote.
 // LIVE: die Order steht hoechstens 45 s (ab dem Senden, die Annahme-Verzoegerung zaehlt mit); ein Live-Vorschlag wird nur in den ersten 20 s angenommen, wie bisher.
 const AUFSCHLAG_ZUERST = false;
+const AUFSCHLAG_MS = 300000;                                           // 29.12.2026: eine Aufschlag-Order steht höchstens 5 min (Abschnitt GEDULD, Punkt D)
 const LIVE_GEDULD_MS = 45000, LIVE_ANNAHME_MS = 20000, TAB_BELEGT_MS = 1500, TAB_BELEGT_MAX = 4;
 const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];   // Orbits Preisleiter (wie im Seiten-Script)
 
@@ -189,7 +190,7 @@ function vorschlagLesen(p, stakeEur) {
   const einsatz = r2(stakeEur);
   if (!(einsatz >= MIN_EINSATZ)) return nein("Orbit: stake " + einsatz + " € below the Orbit minimum " + MIN_EINSATZ + " €");
   if (einsatz > MAX_EINSATZ) return nein("Orbit: stake " + einsatz + " € above " + MAX_EINSATZ + " €");
-  return { eventId, marketId: m[1], selectionId: m[2], sel: p.sel, sport: feed, scope, einsatz, minOdds: Number(p.minOdds), live };
+  return { eventId, marketId: m[1], selectionId: m[2], sel: p.sel, sport: feed, scope, einsatz, minOdds: Number(p.minOdds), live, aufschlag: istAufschlag(p) };
 }
 
 // Eine Order lesen (nur diese Nummer). { lesbar, anzahl, wette } — wette nur, wenn genau eine Zeile.
@@ -262,11 +263,19 @@ async function restWeg(tabId, v, ticket, wt, ctx) {
 //      das Seiten-Script). Der Vorschlag muss dafuer lang genug gelten (75 s); mit 20 s Frist laeuft live wie bisher.
 //   C. RUECKZUG: Steigt die Fair-Quote, waere die Order zu billig. Der Betreiber sieht das und nimmt den Vorschlag aus seiner Liste; die Engine
 //      merkt es beim naechsten Abruf (ctx.zurueckgezogen), der Rest wird sofort storniert. Die Fair-Quote selbst erfaehrt der Agent nie.
+// 29.12.2026 AUFSCHLAG:
+//
+//   D. Trägt der Vorschlag das signierte Feld aufschlag, ist die Mindestquote der Order-Preis: Markt plus 2, 5 oder 10 % nach Tiefe (bot-core.js orbitAufschlag beim Betreiber). Eine Order,
+//      vor dem Anpfiff und live bis zu 5 min. Der Fall des Marktes beendet sie nicht (sie steht mit Absicht darüber), alle anderen Enden gelten: Markt nicht OPEN (Tor), Anpfiff, Auswahl
+//      nicht aktiv, Lage nicht lesbar. ZURÜCKZIEHEN kann der Betreiber hier auch vor dem Anpfiff. Dazu gilt die Order nur auf Zeit (aufschlag.gilt, rund 60 s): Der Betreiber verlängert,
+//      solange EV und Pinnacle-Preis da sind (engine-sw.js). Fällt er aus, storniert der Agent von selbst.
+const istAufschlag = (p) => !!(p && p.aufschlag && typeof p.aufschlag === "object" && Number(p.aufschlag.gilt) > 0);
 const istLive = (p) => !!p && (p.live === true || !!(p.eventIdentity && p.eventIdentity.live === true));
 function geduldBis(p, jetzt) {
   if (!p) return 0;
   const ts = Number(p.tsCreated), ttl = Number(p.ttlMs), start = Number(p.startsTs);
   if (!(ts > 0) || !(ttl > 0)) return 0;
+  if (istAufschlag(p)) { const b = Math.min(ts + ttl - GEDULD_RESERVE_MS, jetzt + AUFSCHLAG_MS, !istLive(p) && start > 0 ? start - VOR_ANPFIFF_MS : Infinity); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
   if (istLive(p)) { const b = Math.min(ts + ttl - GEDULD_RESERVE_MS, jetzt + LIVE_GEDULD_MS); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
   const bis = Math.min(ts + ttl - GEDULD_RESERVE_MS, start > 0 ? start - VOR_ANPFIFF_MS : Infinity);
   return bis - jetzt >= GEDULD_MIN_MS ? bis : 0;
@@ -293,14 +302,14 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   const t0 = Date.now(), grenze = Number(a1.grenze), B0 = Number(a1.roh) > 1 ? Number(a1.roh) : null;
   const neu = (a, stufe, wunsch) => ({ ticket: String(a.offerId), preis: Number(a.preis) || grenze, stufe, wunsch, m: 0, r: wunsch, avg: null, gelesen: false, fertig: false });
   const orders = [neu(a1, Number(a1.preis) > grenze + 1e-9 ? "besser" : "markt", v.einsatz)], o1 = orders[0];   // Stufe nach dem Preis: zur Mindestquote = „markt“
-  const lauf = { pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, tickets: [o1.ticket], wunsch: v.einsatz, grenze, bis, vorschlag: vorschlagKurz(p) };
+  const lauf = { pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, tickets: [o1.ticket], wunsch: v.einsatz, grenze, bis, vorschlag: vorschlagKurz(p), aufschlag: v.aufschlag || undefined };
   await merkeLauf(ctx, nr, lauf);
   ctx.log(`orbitxch: geduldig · Order ${o1.ticket} · BACK ${v.einsatz} € @ ${o1.preis} roh (Markt ${B0 || "—"} · Lay ${a1.lay || "—"} · Tiefe ${a1.tiefe != null ? a1.tiefe : "?"} € · k ${pct(a1.k)}${a1.schlange ? " · Schlange" : ""}) · Mindestquote ${grenze} roh · steht bis ${uhrzeit(bis)} UTC`);
   let stufe = o1.preis > grenze + 1e-9 ? "besser" : "markt", wechsel = t0 + Math.min(GEDULD_BESSER_MAX_MS, (bis - t0) * GEDULD_BESSER_ANTEIL);
   let Bref = B0, Bhoch = B0 && B0 >= grenze - 1e-9 ? B0 : null, fehler = 0, ende = "", unsicher = "", ohneNachlesen = false, erstes = true;
-  // Rueckzug durch den Betreiber: nur live (vor dem Anpfiff bleibt es bei den Regeln oben).
-  const weg = () => v.live && zurueckgezogen(ctx);
-  const schlafe = async (ms) => { if (!v.live) return await sleep(ms); for (let r = ms; r > 0 && !weg(); r -= 1000) await sleep(Math.min(1000, r)); };
+  // Rueckzug durch den Betreiber: live und bei einer Aufschlag-Order (sonst bleibt es vor dem Anpfiff bei den Regeln oben).
+  const weg = () => (v.live || v.aufschlag) && zurueckgezogen(ctx);
+  const schlafe = async (ms) => { if (!v.live && !v.aufschlag) return await sleep(ms); for (let r = ms; r > 0 && !weg(); r -= 1000) await sleep(Math.min(1000, r)); };
   // Live steht die Order erst nach der Annahme-Verzoegerung (betDelay) im Buch: vorher gibt es nichts zu lesen und nichts zu stornieren.
   const verz = v.live ? Math.max(0, Number(a1.betDelay) || 0) * 1000 : 0, erst = verz > 0 ? Math.min(LIVE_WARTEN_MAX_MS, Math.max(BACK_FRIST_MS, verz + LIVE_PUFFER_MS)) : BACK_FRIST_MS;
   const senden1 = (stufeX, betrag, auftragId) => imTab(tabId, { art: "setzen", auftragId, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: betrag, minOdds: v.minOdds, geduld: true, stufe: stufeX }, SETZEN_MS);
@@ -361,7 +370,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
             else if (B0 && B0 >= grenze - 1e-9) { ende = "price fell below the minimum (" + Bhoch + " → " + Bj + ")"; break; }
           }
         }
-        if (Bj && Bref && Bj < grenze - 1e-9 && Bj <= stufenAb(Bref, FALL_STUFEN) + 1e-9) { ende = "price fell (" + Bref + " → " + Bj + ")"; break; }
+        if (!v.aufschlag && Bj && Bref && Bj < grenze - 1e-9 && Bj <= stufenAb(Bref, FALL_STUFEN) + 1e-9) { ende = "price fell (" + Bref + " → " + Bj + ")"; break; }
       }
       if (stufe === "besser" && Date.now() >= wechsel) {
         const w = await zumMarkt();
@@ -390,7 +399,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   const tickets = orders.map((o) => o.ticket), haupt = (orders.slice().sort((x, y) => (y.m || 0) - (x.m || 0))[0] || o1).ticket;
   const teile = orders.map((o) => o.stufe + " " + o.preis + ": " + r2(o.m) + " €").join(", ");
   const cur = (orders.find((o) => o.cur) || {}).cur;
-  const vergleich = schnitt && B0 && B0 >= grenze - 1e-9 ? " · " + (schnitt >= B0 ? "+" : "") + Math.round((schnitt / B0 - 1) * 1000) / 10 + " % vs market at start " + B0 : (B0 ? " · market at start " + B0 : "");
+  const vergleich = schnitt && B0 && (v.aufschlag || B0 >= grenze - 1e-9) ? " · " + (schnitt >= B0 ? "+" : "") + Math.round((schnitt / B0 - 1) * 1000) / 10 + " % vs market at start " + B0 : (B0 ? " · market at start " + B0 : "");
   const offenGeblieben = orders.some((o) => !o.fertig);
   ctx.log(`orbitxch: geduldig Ende · ${ende}${unsicher || offenGeblieben ? " · UNSICHER" : ""} · ${gematcht} von ${v.einsatz} €${schnitt ? " · Schnitt " + schnitt + " roh" : ""} · ${teile} · nach ${sek} s${vergleich}`);
   if (unsicher || offenGeblieben) {
@@ -398,11 +407,12 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
     return await fertig({ status: "uncertain", reason: unsicher || ("Orbit: cancelling the unmatched rest NOT confirmed (" + grund + ") — check Orbit, a resting order may still match"), ticket: haupt,
       odds: schnitt ? effektiv(schnitt, 10000) : effektiv(B0 || grenze), stake: gematcht > 0 ? gematcht : undefined, cur, note: gematcht > 0 ? "Orbit matched " + gematcht + " of " + v.einsatz + " € so far (" + teile + ")" : undefined, nachlesen: n });
   }
-  if (!(gematcht > 0)) return await fertig({ status: "failed", reason: "Orbit: nothing matched at ≥ " + grenze + " (patient order " + teile + ", " + sek + " s, " + ende + ") — order cancelled, no bet", ticket: o1.ticket });
+  const art = v.aufschlag ? "premium order" : "patient order";
+  if (!(gematcht > 0)) return await fertig({ status: "failed", reason: "Orbit: nothing matched at ≥ " + grenze + " (" + art + " " + teile + ", " + sek + " s, " + ende + ") — order cancelled, no bet", ticket: o1.ticket });
   if (schnitt < grenze - 1e-6) return await fertig({ status: "uncertain", reason: "Orbit: orders " + tickets.join(", ") + " show an average " + schnitt + " below the limit " + grenze + " — check Orbit", ticket: haupt, stake: gematcht, odds: effektiv(schnitt, 10000), cur });
   const teil = gematcht < v.einsatz - 0.01;
   return await fertig({ status: "placed", stake: gematcht, odds: effektiv(schnitt, 10000), ticket: haupt, verified: true, rawOdds: schnitt, cur,
-    note: "Orbit patient order: matched " + gematcht + " of " + v.einsatz + " € @ " + schnitt + " (" + teile + ") after " + sek + " s" + vergleich + (teil ? " · rest cancelled (" + ende + ")" : "") + (tickets.length > 1 ? " · orders " + tickets.join(", ") : "") });
+    note: "Orbit " + art + ": matched " + gematcht + " of " + v.einsatz + " € @ " + schnitt + " (" + teile + ") after " + sek + " s" + vergleich + (teil ? " · rest cancelled (" + ende + ")" : "") + (tickets.length > 1 ? " · orders " + tickets.join(", ") : "") });
 }
 
 async function setzenEinmal(p, stakeEur, ctx, nr) {
@@ -421,8 +431,9 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   const tabId = offenTab.tabId;
   // 28.12.2026: Der laengere Live-Vorschlag (75 s) ist nur zum Warten da. Angenommen wird er wie bisher nur in den ersten 20 s, der Preis waere sonst alt.
   if (v.live && Number(p.ttlMs) > LIVE_ANNAHME_MS && Date.now() - Number(p.tsCreated) > LIVE_ANNAHME_MS) return nein("Orbit: live proposal not reached within " + LIVE_ANNAHME_MS / 1000 + " s");
-  if (v.live && zurueckgezogen(ctx)) return nein("Orbit: " + RUECKZUG);
+  if ((v.live || v.aufschlag) && zurueckgezogen(ctx)) return nein("Orbit: " + RUECKZUG);
   const bis = geduldBis(p, Date.now());   // 09.12.2026: mit genug Restzeit geduldig (Abschnitt GEDULD); 28.12.2026 auch live
+  if (v.aufschlag && !bis) return nein("Orbit: too little time left for a premium order");
   ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}${v.scope === "h1" ? ", 1. Halbzeit (HALF_TIME)" : ""}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv${bis ? " · geduldig bis " + uhrzeit(bis) + " UTC" : ""}`);
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
@@ -432,10 +443,10 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   const spaeter = (ticket, grenze) => ({ pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, ticket: String(ticket), wunsch: v.einsatz, grenze: Number(grenze) || null, bis: Date.now() + SPAETER_BIS_MS });
   const t0 = Date.now();
   const auftrag1 = Object.assign({ art: "setzen", auftragId: nr, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds },
-    bis ? { geduld: true, stufe: AUFSCHLAG_ZUERST && !v.live ? "besser" : "markt" } : {});
+    bis ? { geduld: true, stufe: AUFSCHLAG_ZUERST && !v.live && !v.aufschlag ? "besser" : "markt" } : {}, v.aufschlag ? { aufschlag: true } : {});
   let a = await imTab(tabId, auftrag1, SETZEN_MS);
   // 28.12.2026: Live-Orders laufen jetzt nebeneinander, der Tab sendet aber immer nur eine zugleich. Ist er belegt (nichts gesendet), kurz warten statt absagen.
-  for (let i = 0; bis && i < TAB_BELEGT_MAX && a && a.gesendet === false && !a.error && /another order is running/.test(String(a.reason || "")) && !(v.live && zurueckgezogen(ctx)); i++) { await sleep(TAB_BELEGT_MS); a = await imTab(tabId, auftrag1, SETZEN_MS); }
+  for (let i = 0; bis && i < TAB_BELEGT_MAX && a && a.gesendet === false && !a.error && /another order is running/.test(String(a.reason || "")) && !((v.live || v.aufschlag) && zurueckgezogen(ctx)); i++) { await sleep(TAB_BELEGT_MS); a = await imTab(tabId, auftrag1, SETZEN_MS); }
   if (a && a.gesendet === false && !a.error) {
     await vergiss(ctx, nr);
     const reason = a.fehltKern ? "Orbit: the page was reloaded before the order — nothing sent" : String(a.reason || "Orbit: not sent — nothing sent");
@@ -534,7 +545,7 @@ export async function nachlesen(ctx) {
   for (const nr of Object.keys(m)) {
     const e = m[nr], res = e && e.res;
     // 09.12.2026: eine geduldige Order, deren Lauf nicht mehr lebt (Worker neu gestartet), 15 s nach ihrem Ende: Reste stornieren, Ergebnis melden.
-    if (e && e.stand === "laeuft" && e.lauf && Array.isArray(e.lauf.tickets) && e.lauf.tickets.length && !_laufend.has(nr) && jetzt > Number(e.lauf.bis) + WAISE_NACH_MS && jetzt - (Number(e.ts) || 0) < SPAETER_BIS_MS) { waisen.push(nr); continue; }
+    if (e && e.stand === "laeuft" && e.lauf && Array.isArray(e.lauf.tickets) && e.lauf.tickets.length && !_laufend.has(nr) && (e.lauf.aufschlag === true || jetzt > Number(e.lauf.bis) + WAISE_NACH_MS) /* 29.12.2026: eine Aufschlag-Order ohne Lauf sieht keinen Rueckzug mehr, sofort aufraeumen */ && jetzt - (Number(e.ts) || 0) < SPAETER_BIS_MS) { waisen.push(nr); continue; }
     if (!e || e.stand !== "fertig" || !res) continue;
     // Eine verwaiste Order bringt den Vorschlag mit: die Engine legt damit die Quittung an, falls es keine gibt (der Worker brach vor der Quittung ab).
     const mehr = e.lauf && e.lauf.vorschlag ? { vorschlag: e.lauf.vorschlag, wunsch: e.lauf.wunsch } : {};
@@ -575,8 +586,9 @@ export function place(p, stakeEur, ctx) {
   const nr = auftragNr(p);
   if (!nr) return Promise.resolve({ status: "blocked", reason: "Orbit: proposalId missing — nothing sent" });
   if (_laufend.has(nr)) return _laufend.get(nr);
+  // 29.12.2026: Eine Aufschlag-Order auch nicht, der Betreiber rechnet Preis und Aufschlag neu.
   // 28.12.2026: Live gibt es keinen zweiten Versuch. Bisher sorgte die Frist von 20 s dafuer (naechster Versuch der Engine nach 45 s); mit 75 s muss es hier stehen.
-  const lauf = setzenEinmal(p, stakeEur, ctx, nr).then((r) => (istLive(p) && r && (r.status === "blocked" || r.status === "failed") ? Object.assign({}, r, { endgueltig: true }) : r)).finally(() => { _laufend.delete(nr); });
+  const lauf = setzenEinmal(p, stakeEur, ctx, nr).then((r) => ((istLive(p) || istAufschlag(p)) && r && (r.status === "blocked" || r.status === "failed") ? Object.assign({}, r, { endgueltig: true }) : r)).finally(() => { _laufend.delete(nr); });
   _laufend.set(nr, lauf);
   return lauf;
 }
