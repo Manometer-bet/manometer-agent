@@ -355,14 +355,15 @@ async function kontoLesenAlle(b, loc, sofort) {
 // Eine unsichere Wette kann sich später klären (Orbit: Storno abgelehnt, der Rest wurde
 // danach doch angenommen). Adapter mit nachlesen(ctx) liefern [{ proposalId, res }]; eine Quittung, die noch uncertain ist, wird an Ort und Stelle
 // berichtigt und geht mit dem nächsten Status nach oben (die Bridge zieht placed vor uncertain vor). Höchstens einmal je Minute, nur angehakte Bücher.
-const NACHLESEN_TAKT_MS = 60000;
+const NACHLESEN_TAKT_MS = 60000, NACHLESEN_EILIG_MS = 5000;   // 29.12.2026: eilig = bei Orbit steht noch der Rest einer beendeten Order, den Orbit bisher nicht stornieren liess
 // 09.12.2026: Quittungen und Pausen je Buch schreiben jetzt auch Auftraege, die nebenher laufen (geduldige Orbit-Order). Jedes Lesen-aendern-schreiben
 // dieser Listen reiht sich hier ein, sonst ueberschriebe einer den anderen und eine Quittung ginge still verloren. Im Schritt selbst nur store.get/set.
 let _schreibKette = Promise.resolve();
 function nacheinander(f) { const lauf = _schreibKette.then(f); _schreibKette = lauf.catch(() => {}); return lauf; }
 let _nachLauf = false, _nachTs = 0;
 async function nachlesenAlle(b, loc) {
-  if (_nachLauf || Date.now() - _nachTs < NACHLESEN_TAKT_MS) return;
+  const eilig = (loc.books || []).some((k) => ADAPTERS[k] && typeof ADAPTERS[k].nachlesenEilig === "function" && ADAPTERS[k].nachlesenEilig());
+  if (_nachLauf || Date.now() - _nachTs < (eilig ? NACHLESEN_EILIG_MS : NACHLESEN_TAKT_MS)) return;
   _nachLauf = true; _nachTs = Date.now();
   try {
     const korr = [];
