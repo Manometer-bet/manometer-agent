@@ -187,6 +187,10 @@
     return { token, exp, rest };
   }
 
+  // Laeuft die Sitzung ab, liefert /get-token stundenlang weiter dasselbe
+  // abgelaufene Token. Das ist abgemeldet, nicht „angemeldet“. 60 s Luft fuer Uhren.
+  const abgelaufen = (zu) => (zu.rest < -60 ? "not logged in at betonline.ag (session expired " + Math.round(-zu.rest / 60) + " min ago)" : null);
+
   async function angebot(a) {
     const s = a.slug, pfad = s.scheduleText ? "/api/offering/Sports/offering-by-scheduletext" : "/api/offering/Sports/offering-by-league";
     const res = await abruf(OFFER + pfad, { method: "POST", headers: kopf(null), body: JSON.stringify({ Sport: s.sport, League: s.league, ScheduleText: s.scheduleText || null, filterTime: 0 }), credentials: "omit" }, FRIST_MS);
@@ -216,6 +220,7 @@
     if (!a) return nein("order incomplete");
     let zu;
     try { zu = await zugang(); } catch (e) { return nein(String((e && e.message) || e)); }
+    if (abgelaufen(zu)) return nein(abgelaufen(zu));
     if (zu.rest < TOKEN_REST_S) return nein("sign-in token expires in " + zu.rest + " s");
     let j;
     try { j = await angebot(a); } catch (e) { return nein("offering fetch failed: " + String((e && e.message) || e).slice(0, 120)); }
@@ -265,6 +270,7 @@
   // die Seite fragt sie selbst alle 6 s, ohne Inhalt, mit gsetting; die Antwort traegt auch Name und Kundennummer — die bleiben hier.
   async function kontoStand() {
     const zu = await zugang();
+    if (abgelaufen(zu)) return { ok: false, loggedIn: false, abgelaufen: zu.exp, fehler: abgelaufen(zu) };
     const aus = { ok: true, loggedIn: true, expiresInSec: Math.max(0, zu.rest), saldo: null, bonus: null, hold: null };
     try {
       const r = await abruf("/wallet/customer/update-balance", { method: "POST", credentials: "same-origin", cache: "no-store", headers: kopf(null) }, FRIST_MS);

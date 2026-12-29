@@ -29,6 +29,9 @@
     if (!r.ok) throw new Error("HTTP " + r.status + (/just a moment|nur einen moment/i.test(t) ? " (Cloudflare check — open the tab and confirm once)" : ""));
     try { return JSON.parse(t); } catch (_) { throw new Error("no JSON (HTTP " + r.status + ")"); }
   }
+  // 1.2.96 (29.12.2026): den Schein lesen und den Merkzettel fuehren — der Kern raeumt alte Tipps selbst weg (IWSETZEN, ALTE TIPPS)
+  async function hole(pfad) { const r = await fetch(pfad, { credentials: "include", headers: { Accept: "application/json" } }); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
+  const umfeld = () => ({ post, hole, merker: typeof IWSETZEN.merker === "function" ? IWSETZEN.merker(chrome.storage && chrome.storage.local) : null, warte: (ms) => new Promise((r) => setTimeout(r, ms)) });
   chrome.runtime.onMessage.addListener((msg, _abs, antwort) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.cmd === "iwPing") { antwort({ ok: true, version: VERSION, kern: typeof IWSETZEN === "object" ? IWSETZEN.VERSION : null, kombi: kombiDa(), ort: /foreign|blocked|restricted/i.test(location.pathname) ? "the page refuses this address (" + location.pathname.slice(0, 40) + ")" : null, abfrage: abfrage() }); return; }
@@ -40,7 +43,7 @@
       einmal(msg.auftragId, () => {
         if (laeuft) return { status: "failed", reason: "interwetten combo: another order is running in this tab — nothing sent" };
         laeuft = true;
-        return IWSETZEN.setzenKombi({ legs: msg.legs, amount: msg.amount, minTotalOdds: msg.minTotalOdds, armed: true }, { post, warte: (ms) => new Promise((r) => setTimeout(r, ms)) })
+        return IWSETZEN.setzenKombi({ legs: msg.legs, amount: msg.amount, minTotalOdds: msg.minTotalOdds, armed: true }, umfeld())
           .finally(() => { laeuft = false; });
       }).then((r) => antwort(r), (e) => antwort({ status: "uncertain", reason: "interwetten combo: " + String((e && e.message) || e).slice(0, 120) + " — check the bet history" }));
       return true;
@@ -51,7 +54,7 @@
     if (abfrage()) { antwort({ status: "failed", reason: "interwetten: Cloudflare check open in the tab — confirm it once, nothing sent" }); return; }
     if (msg.armed !== true) { antwort({ status: "failed", reason: "interwetten: order not armed — nothing sent" }); return; }
     laeuft = true;
-    IWSETZEN.setzen({ outcomeId: msg.outcomeId, marketId: msg.marketId, eventId: msg.eventId, isLive: msg.isLive === true, amount: msg.amount, minOdds: msg.minOdds }, { post, warte: (ms) => new Promise((r) => setTimeout(r, ms)) })
+    IWSETZEN.setzen({ outcomeId: msg.outcomeId, marketId: msg.marketId, eventId: msg.eventId, isLive: msg.isLive === true, amount: msg.amount, minOdds: msg.minOdds }, umfeld())
       .then((r) => antwort(r), (e) => antwort({ status: "uncertain", reason: "interwetten: " + String((e && e.message) || e).slice(0, 120) + " — check the bet history" }))
       .finally(() => { laeuft = false; });
     return true;

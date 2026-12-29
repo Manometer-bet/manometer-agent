@@ -13,10 +13,10 @@
 //   (Befehle und Antwortform aus dem Bundle bettingslip-13, 25.10.2026 im GR-Chrome gelesen; Einzelheiten unten am Kern).
 // Regeln: placed NUR bei isSaved / Zustand 3. failed nur, solange sicher nichts gespeichert ist (vor dem Absenden oder ausdrueckliche
 // Absage). Alles Unklare NACH dem Absenden = uncertain. Liegen schon andere Tipps im Schein: nichts absenden (der Betreiber koennte
-// sie gerade selbst zusammenstellen). Kontostand und Sitzungsdaten verlassen diesen Kern nie.
+// sie gerade selbst zusammenstellen; seit 29.12.2026 gilt das 10 min, siehe ALTE TIPPS). Kontostand und Sitzungsdaten verlassen diesen Kern nie.
 (function (root) {
   "use strict";
-  var VERSION = "2";   // 2 = mit setzenKombi (25.10.2026)
+  var VERSION = "3";   // 2 = mit setzenKombi (25.10.2026); 3 = raeumt alte Tipps selbst weg (29.12.2026)
   var BEFEHL = { RequestLiveSubmit: 0, DoLiveSubmit: 1, RemoveBets: 2, AddBets: 3, SetSingleAmount: 7, SetCombiAmount: 9 };
   var NACHFRAGEN_MAX = 25;
 
@@ -30,6 +30,61 @@
     if (e.limitMax) t = "stake above the account limit" + (mine && Number(mine.maxLimit) > 0 ? " (max " + mine.maxLimit + " €)" : "") + (t ? " — " + t : "");
     if (e.limitMin) t = "stake below the minimum" + (mine && Number(mine.minLimit) > 0 ? " (min " + mine.minLimit + " €)" : "") + (t ? " — " + t : "");
     return t || "refused";
+  }
+
+  // ---- 29.12.2026 ALTE TIPPS.
+  //
+  // Ursache (Skripte der Seite gelesen und ohne Einsatz nachgestellt, 29.12.2026): Steht im Konto „Schein nach dem Absenden leeren“ auf aus
+  // (globalSettings.clearBettingSlipAfterSubmit), legt die Seite zu jedem gespeicherten Schein einen neuen MIT denselben Tipps an (POST …/clone
+  // { keepItems: true }), auch erst beim naechsten Laden. Unser RemoveBets war da schon durch, und der naechste Auftrag hielt den Tipp fuer fremd.
+  // Jetzt: 1) Nach dem Speichern selbst abschliessen (clone mit keepItems false, wie die Seite bei „leeren“). 2) Vor jedem Auftrag nachsehen:
+  // eigene Reste sofort raus; fremde Tipps, sobald sie RUHE_MS unveraendert liegen. Frischere bleiben, dann wird nichts gesendet.
+  // Braucht env.hole(pfad) → Promise<JSON>, env.merker { lesen, schreiben }. Ohne sie oder ohne lesbare Antwort gilt der alte Weg: AddBets prueft.
+  var SCHEIN = "/v2/en/web/sportsbook/bettingslip", RUHE_MS = 10 * 60000, MERK_MS = 7 * 86400000, FRIST_MS = 5000;
+  var LAEUFT = 1, GESPEICHERT = 5;   // submissionState dieser Schnittstelle: 0 offen, 1 laeuft, 5 gespeichert, 10 abgelehnt (nicht die Werte von /bettingslip/*)
+  var FREMD = "the betting slip already holds other selections";
+  function mitFrist(p) { return typeof setTimeout !== "function" ? p : new Promise(function (ja, nein) { var t = setTimeout(function () { nein(new Error("timeout")); }, FRIST_MS); Promise.resolve(p).then(function (x) { clearTimeout(t); ja(x); }, function (e) { clearTimeout(t); nein(e); }); }); }
+  async function scheinLesen(env) {
+    try {
+      var r = await mitFrist(env.hole(SCHEIN)), b = r && r.bettingSlip;
+      if (!b || !Array.isArray(b.singleBets)) return null;
+      return { zustand: Number(b.submissionState), ids: b.singleBets.map(function (x) { return String(x && x.outcomeId); }) };
+    } catch (_) { return null; }
+  }
+  async function neuerSchein(env) { try { await mitFrist(env.post(SCHEIN + "/clone", { keepItems: false, applyDefaultStake: false, updateDefaultStake: false })); } catch (_) {} }
+  async function merkerLesen(env) { try { return Object.assign({}, await env.merker.lesen()); } catch (_) { return {}; } }
+  async function merkerSchreiben(env, m) { try { await env.merker.schreiben(m); } catch (_) {} }
+  // Vor dem Auftrag: null = der Schein ist frei (oder nicht lesbar), sonst der Grund. eigene = Nummern dieses Auftrags, sie werden vorgemerkt.
+  async function platzMachen(env, eigene, befehl) {
+    if (!env || typeof env.hole !== "function" || !env.merker) return null;
+    var jetzt = typeof env.jetzt === "function" ? env.jetzt() : Date.now(), s = await scheinLesen(env), alt = await merkerLesen(env), neu = {}, i;
+    for (i = 0; s && s.zustand === LAEUFT && i < 5; i++) { await env.warte(1000); s = await scheinLesen(env); }
+    if (s && s.zustand === LAEUFT) return "the book is still deciding on the previous betting slip";
+    if (s && s.zustand === GESPEICHERT) { await neuerSchein(env); s = await scheinLesen(env); }
+    Object.keys(alt).forEach(function (k) { if (alt[k] && alt[k].eigen && jetzt - alt[k].t < MERK_MS) neu[k] = alt[k]; });
+    ((s && s.ids) || []).forEach(function (k) { if (!neu[k]) neu[k] = alt[k] && !alt[k].eigen ? alt[k] : { t: jetzt }; });
+    var darfWeg = function (k) { return !!neu[k] && (neu[k].eigen === true || jetzt - neu[k].t >= RUHE_MS); };
+    if (s && s.ids.length) {
+      var weg = s.ids.filter(darfWeg);
+      for (i = 0; i < weg.length; i++) { try { await befehl("RemoveBets", { outcomeId: Number(weg[i]) }); } catch (_) {} }
+      if (weg.length) s = await scheinLesen(env);
+      if (s && s.ids.length && s.ids.every(darfWeg)) { await neuerSchein(env); s = await scheinLesen(env); }
+    }
+    if (s && s.ids.length) { await merkerSchreiben(env, neu); return FREMD; }
+    var rest = {}; Object.keys(neu).forEach(function (k) { if (neu[k].eigen) rest[k] = neu[k]; });
+    eigene.forEach(function (k) { rest[String(k)] = { t: jetzt, eigen: true }; });
+    await merkerSchreiben(env, rest);
+    return null;
+  }
+  // Nach dem Speichern: den fertigen Schein abschliessen. Aendert nie das Ergebnis der Wette.
+  async function abschliessen(env, eigene) {
+    if (!env || typeof env.hole !== "function") return;
+    var s = await scheinLesen(env), mein = eigene.map(String);
+    if (s && (s.zustand === GESPEICHERT || (s.zustand !== LAEUFT && s.ids.length && s.ids.every(function (k) { return mein.indexOf(k) >= 0; })))) await neuerSchein(env);
+  }
+  // Merkzettel im Speicher der Erweiterung (nie in der Seite): { Auswahl-Nr.: { t: zuerst gesehen, eigen } }
+  function merker(speicher) {
+    return { lesen: async function () { return (await speicher.get("iwScheinMerker")).iwScheinMerker || {}; }, schreiben: function (m) { return speicher.set({ iwScheinMerker: m }); } };
   }
 
   // a = { outcomeId, marketId, eventId, isLive, amount, minOdds }; env = { post(pfad, inhalt) → Promise<JSON>, warte(ms) → Promise }
@@ -49,10 +104,11 @@
     var meins = function (m) { return ((m && m.singleBets) || []).filter(function (b) { return String(b && b.id) === String(oid); })[0] || null; };
     async function aufraeumen() { try { await befehl("RemoveBets", { outcomeId: oid }); } catch (_) {} }
     var fertig = function (o) { o.ms = Date.now() - t0; return o; };
-    var m;
+    var m, voll = await platzMachen(env, [oid], befehl);
+    if (voll) return fertig({ status: "failed", reason: "interwetten: " + voll + " — nothing placed" + (voll === FREMD ? " (cleared automatically once they sit unchanged for 10 min)" : "") });
     // 1) Tipp in den Schein — noch ohne Einsatz
     try { m = await befehl("AddBets", { outcomeId: oid, marketId: mid, eventId: eid, amount: 0, isLive: a.isLive === true, isBetbuilder: false }); }
-    catch (e) { return fertig({ status: "failed", reason: "interwetten: betting slip not reachable (" + String((e && e.message) || e).slice(0, 80) + ") — nothing placed" }); }
+    catch (e) { await aufraeumen(); return fertig({ status: "failed", reason: "interwetten: betting slip not reachable (" + String((e && e.message) || e).slice(0, 80) + ") — nothing placed" }); }
     if (!m || !m.global) { await aufraeumen(); return fertig({ status: "failed", reason: "interwetten: unreadable answer when adding the selection — nothing placed" }); }
     if (m.global.isLoggedIn === false || (m.global.error && m.global.error.isLoggedOut)) { await aufraeumen(); return fertig({ status: "failed", reason: "interwetten: not signed in — nothing placed" }); }
     var b = meins(m);
@@ -103,7 +159,7 @@
     if (!gespeichert) return fertig({ status: "uncertain", reason: "interwetten: the book is still deciding after " + n + " follow-ups — check the bet history", odds: quote });
     var sum = m && m.global && m.global.summary, ticket = null;
     try { var x = sum && (sum.bets ? sum.bets[0] : sum); if (x) ticket = x.betId || x.ticketId || x.betslipId || x.id || null; } catch (_) {}
-    await aufraeumen();                                       // wie die Seite: Schein nach dem Speichern leeren
+    await aufraeumen(); await abschliessen(env, [oid]);       // wie die Seite: Schein nach dem Speichern leeren
     return fertig({ status: "placed", odds: quote, stake: betrag, ticket: ticket != null ? String(ticket) : undefined, verified: true, nachfragen: n, liveDelay: verz });
   }
 
@@ -180,7 +236,8 @@
       if (!(q >= mindGesamt - 1e-9)) return "total odds " + q.toFixed(3) + " below min " + mindGesamt;
       return null;
     };
-    var m, f;
+    var m, f = await platzMachen(env, Object.keys(nummern), befehl);
+    if (f) return fertig({ status: "failed", reason: "interwetten combo: " + f + " — nothing placed" + (f === FREMD ? " (cleared automatically once they sit unchanged for 10 min)" : ""), legs: [] });
     // 1) Beine nacheinander in den Schein — ohne Einsatz
     for (i = 0; i < beine.length; i++) {
       var B = beine[i];
@@ -241,11 +298,11 @@
     if (!gespeichert) return fertig({ status: "uncertain", reason: "interwetten combo: the book is still deciding after " + n + " follow-ups — check the bet history", odds: quote, legs: gelegt });
     var sum = m && m.global && m.global.summary, ticket = null;
     try { var x2 = sum && (sum.bets ? sum.bets[0] : sum); if (x2) ticket = x2.betId || x2.ticketId || x2.betslipId || x2.id || null; } catch (_) {}
-    await aufraeumen();                                       // wie die Seite: Schein nach dem Speichern leeren
+    await aufraeumen(); await abschliessen(env, Object.keys(nummern));   // wie die Seite: Schein nach dem Speichern leeren
     return fertig({ status: "placed", odds: quote, stake: betrag, legs: gelegt, ticket: ticket != null ? String(ticket) : undefined, verified: true, nachfragen: n, liveDelay: verz });
   }
 
-  var API = { VERSION: VERSION, BEFEHL: BEFEHL, setzen: setzen, setzenKombi: setzenKombi, fehlerText: fehlerText, KOMBI_MIN: KOMBI_MIN, KOMBI_MAX: KOMBI_MAX, produkt: produkt };
+  var API = { VERSION: VERSION, BEFEHL: BEFEHL, SCHEIN: SCHEIN, RUHE_MS: RUHE_MS, merker: merker, setzen: setzen, setzenKombi: setzenKombi, fehlerText: fehlerText, KOMBI_MIN: KOMBI_MIN, KOMBI_MAX: KOMBI_MAX, produkt: produkt };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
   if (root) root.IWSETZEN = API;
 })(typeof globalThis !== "undefined" ? globalThis : this);
