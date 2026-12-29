@@ -32,6 +32,10 @@ const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit 
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
 const PING_MS = 5000, OFFEN_MS = 12000, STORNO_MS = 30000, SETZEN_MS = 40000, PROBE_ALLE_MS = 60000, STAND_GILT_MS = 180000;
 // 04.11.2026: Nachlesen. Storno nicht bestaetigt: noch hoechstens 20 s alle 2 s lesen; danach liest der Status-Takt (nachlesen unten) bis 3 h nach dem Senden.
+// 29.12.2026: Bei gesperrtem Markt (Tor, Videobeweis) lehnt Orbit jeden Storno ab (HTTP 400). Bisher blieb es bei dem einen Versuch, die Order stand nach der
+// Sperre weiter im Buch. Jetzt: abgelehnt = alle 4 s ein neuer Versuch (sofortige Order 20 s, wartende 90 s lang, sie haelt niemanden auf), danach im Status-Takt
+// alle 5 s, nach 10 min einmal je Minute, bis 3 h. Das Script liest vor jedem Storno und storniert nur einen offenen Rest dieser einen Order.
+const STORNO_WARTEND_MS = 90000, STORNO_EILIG_MS = 10 * 60000, STORNO_EILIG_GILT_MS = 15000;
 const NACHLESEN_MS = 20000, NACHLESEN_TAKT_MS = 2000, SPAETER_BIS_MS = 3 * 3600e3, KORREKTUR_GILT_MS = 24 * 3600e3;
 const MERKER = "orbitAuftraege", MERKER_MAX = 300, MERKER_TAGE_MS = 7 * 24 * 3600e3;
 // 09.12.2026 GEDULD (Abschnitt unten): ab 20 s Restzeit; Lage alle 5 s; 60 % der Zeit (hoechstens 2 min) zum besseren Preis; Schluss 8 s vor dem Ablauf
@@ -91,6 +95,21 @@ async function kernBereit(tabId) {
   catch (e) { return "script injection failed: " + String((e && e.message) || e).slice(0, 80); }
   p = await imTab(tabId, { art: "ping" }, PING_MS);
   return p && p.ok && p.kern === KERN ? null : "page script did not answer" + (p && p.error ? " (" + p.error + ")" : "");
+}
+// 29.12.2026: Laedt die Orbit-Seite neu, waehrend eine Order wartet, ist das Script weg (fehltKern); wird der Tab geschlossen, meldet Chrome „No tab with id“. In
+// beiden Faellen wurde nichts ausgefuehrt. Vorher endete das Warten nach drei solchen Lesungen, und auch der Storno kam nie an: die Order blieb bei Orbit stehen.
+// Darum fuer Lesen und Stornieren (nie fuer „setzen“): Script neu einspritzen bzw. einen anderen Orbit-Tab nehmen und denselben Auftrag einmal wiederholen.
+// Mit ctx (nur beim Storno) wird notfalls ein Orbit-Tab im Hintergrund geoeffnet.
+const nichtAusgefuehrt = (r) => !!r && (r.fehltKern === true || /No tab with id/i.test(String(r.error || "")));
+async function imTabFest(tabId, auftrag, fristMs, ctx) {
+  const r = await imTab(tabId, auftrag, fristMs);
+  if (!nichtAusgefuehrt(r)) return r;
+  let ziel = tabId, grund = "";
+  if (r.fehltKern !== true) { const t = ctx ? await seitenTab(ctx) : { tabId: ((await offeneTabs())[0] || {}).id }; ziel = t.tabId; grund = t.error || ""; }
+  if (ziel != null && !grund) grund = (await kernBereit(ziel)) || "";
+  if (ziel == null || grund) return Object.assign({}, r, { error: grund || r.error || "no Orbit tab open" });
+  const n = await imTab(ziel, auftrag, fristMs);
+  return nichtAusgefuehrt(n) ? Object.assign({}, n, { error: n.error || "the Orbit page was reloaded" }) : n;
 }
 async function offeneTabs() {
   const tabs = (await tabsQuery({ url: TAB_MUSTER })).filter((t) => t && t.id != null && !t.discarded);
@@ -195,16 +214,16 @@ function vorschlagLesen(p, stakeEur) {
 
 // Eine Order lesen (nur diese Nummer). { lesbar, anzahl, wette } — wette nur, wenn genau eine Zeile.
 async function wetteLesen(tabId, marketId, ticket) {
-  const o = await imTab(tabId, { art: "offen", marketId, offerId: ticket }, OFFEN_MS);
+  const o = await imTabFest(tabId, { art: "offen", marketId, offerId: ticket }, OFFEN_MS);
   if (!o || !o.ok || !Array.isArray(o.wetten)) return { lesbar: false, grund: (o && (o.grund || o.error)) || "empty" };
   const z = o.wetten.filter((x) => x && String(x.offerId) === String(ticket));
   return { lesbar: true, anzahl: z.length, wette: z.length === 1 ? z[0] : null };
 }
-// Rest einer Order stornieren und den Stand danach bestimmen. Nie ein zweiter Storno. Rueckgabe { bestaetigt, stand, s, nachgelesen }.
+// Rest einer Order stornieren und den Stand danach bestimmen. Ein neuer Storno nur, wenn Orbit den vorigen nicht angenommen hat. Rueckgabe { bestaetigt, stand, s, nachgelesen }.
 // (09.12.2026 aus setzenEinmal herausgezogen, damit die geduldige Order genau denselben Weg nimmt; Ablauf unveraendert.)
-async function restWeg(tabId, v, ticket, wt, ctx) {
-  const lies = () => wetteLesen(tabId, v.marketId, ticket);
-  const s = await imTab(tabId, { art: "storno", marketId: v.marketId, offerId: ticket }, STORNO_MS);
+async function restWeg(tabId, v, ticket, wt, ctx, dauer = NACHLESEN_MS) {
+  const lies = () => wetteLesen(tabId, v.marketId, ticket), storno = () => imTabFest(tabId, { art: "storno", marketId: v.marketId, offerId: ticket }, STORNO_MS, ctx);
+  let s = await storno();
   let bestaetigt = !!(s && s.ok === true), stand = (s && s.danach) || (s && s.davor) || wt, nachgelesen = false;
   // Storno angenommen, Rest aber noch im Buch: nur noch einmal LESEN, kein zweiter Storno. In orbit-auftraege.ndjson zeigte das Lesen nach 1,2 s
   // bei 30 von 170 BACK-Stornos noch PLACED; zwei spaetere Lesungen (58 s) zeigten CANCELLED.
@@ -217,12 +236,19 @@ async function restWeg(tabId, v, ticket, wt, ctx) {
     }
   }
   // Pohang–Gamba, Unentschieden live: Orbit lehnte den Storno ab (HTTP 400), gemeldet
-  // wurden 0,27 statt 10 €, der Rest wurde danach doch angenommen. Darum weiter LESEN, kein zweiter Storno, bis kein Rest mehr im Buch steht
-  // (angenommen, gestrichen oder verfallen). Fehlt die Zeile, wird nichts geraten. Bleibt der Rest, liest der Status-Takt spaeter nach.
+  // wurden 0,27 statt 10 €, der Rest wurde danach doch angenommen. Darum weiter LESEN, bis kein Rest mehr im Buch steht (angenommen, gestrichen
+  // oder verfallen). Fehlt die Zeile, wird nichts geraten. 29.12.2026: Hat Orbit den Storno nicht angenommen, ist jede zweite Runde ein neuer Versuch.
   if (!bestaetigt) {
-    ctx.log(`orbitxch: Storno nicht bestaetigt · Order ${ticket} · lese bis ${NACHLESEN_MS / 1000} s nach`);
-    for (let i = 0; i < NACHLESEN_MS / NACHLESEN_TAKT_MS && Number(stand.sizeRemaining) > 0; i++) {
+    ctx.log(`orbitxch: Storno nicht bestaetigt (${String((s && (s.grund || s.error)) || "?").slice(0, 60)}) · Order ${ticket} · lese bis ${dauer / 1000} s nach${s && s.angenommen === true ? "" : ", storniere erneut"}`);
+    const ab = Date.now();
+    for (let i = 1; i <= dauer / NACHLESEN_TAKT_MS && Date.now() - ab < dauer && Number(stand.sizeRemaining) > 0; i++) {
       await sleep(NACHLESEN_TAKT_MS);
+      if (i % 2 === 0 && !(s && s.angenommen === true)) {
+        s = await storno();
+        if (s && (s.danach || s.davor)) stand = s.danach || s.davor;
+        if (s && s.ok === true && s.nichtsOffen !== true) ctx.log(`orbitxch: Storno angenommen · Order ${ticket} · nach ${(i * NACHLESEN_TAKT_MS) / 1000} s`);
+        continue;
+      }
       const n = await lies();
       if (n.wette) stand = n.wette;
       else if (n.lesbar && !n.anzahl) break;
@@ -348,7 +374,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
       if (Date.now() >= bis) { ende = "time up"; break; }
       if (erstes) await sleep(Math.max(0, Math.min(erst, bis - Date.now()))); else await schlafe(Math.max(0, Math.min(GEDULD_TAKT_MS, bis - Date.now())));
       erstes = false;
-      const l = await imTab(tabId, { art: "lage", scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
+      const l = await imTabFest(tabId, { art: "lage", scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
       if (!l || !l.ok || !Array.isArray(l.wetten)) { if (weg()) { ende = RUECKZUG; break; } if (++fehler >= LAGE_FEHLER_MAX) { ende = "state not readable (" + String((l && (l.grund || l.error)) || "empty").slice(0, 60) + ")"; break; } continue; }
       fehler = 0;
       for (const o of orders) if (!o.fertig) uebernehmen(o, l.wetten, v);
@@ -385,9 +411,9 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   let grund = "";
   for (const o of orders) {
     if (o.fertig || (o.gelesen && !(o.r > 0))) { o.fertig = true; continue; }
-    if (o.fremd || o.storniert) continue;   // nie ein zweiter Storno; eine fremde Zeile wird nicht angefasst
+    if (o.fremd || o.storniert) continue;   // schon versucht (weiter geht es in nachlesen); eine fremde Zeile wird nicht angefasst
     try {
-      const w = await restWeg(tabId, v, o.ticket, o.zeile || { offerId: o.ticket, side: "BACK", selectionId: v.selectionId, sizeMatched: o.m, sizeRemaining: o.r }, ctx);
+      const w = await restWeg(tabId, v, o.ticket, o.zeile || { offerId: o.ticket, side: "BACK", selectionId: v.selectionId, sizeMatched: o.m, sizeRemaining: o.r }, ctx, STORNO_WARTEND_MS);
       if (w.stand) uebernehmen(o, [w.stand], v);
       if (w.bestaetigt) { o.fertig = true; o.r = 0; } else grund = grund || String((w.s && (w.s.grund || w.s.error)) || "?").slice(0, 80);
     } catch (e) { grund = grund || String((e && e.message) || e).slice(0, 80); }
@@ -404,7 +430,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   ctx.log(`orbitxch: geduldig Ende · ${ende}${unsicher || offenGeblieben ? " · UNSICHER" : ""} · ${gematcht} von ${v.einsatz} €${schnitt ? " · Schnitt " + schnitt + " roh" : ""} · ${teile} · nach ${sek} s${vergleich}`);
   if (unsicher || offenGeblieben) {
     const n = ohneNachlesen ? undefined : Object.assign(spaeter(o1.ticket, grenze), orders.length > 1 ? { tickets } : {});
-    return await fertig({ status: "uncertain", reason: unsicher || ("Orbit: cancelling the unmatched rest NOT confirmed (" + grund + ") — check Orbit, a resting order may still match"), ticket: haupt,
+    return await fertig({ status: "uncertain", reason: unsicher || ("Orbit: cancelling the unmatched rest NOT confirmed (" + grund + ") — check Orbit, a resting order may still match (the Agent keeps trying to cancel it)"), ticket: haupt,
       odds: schnitt ? effektiv(schnitt, 10000) : effektiv(B0 || grenze), stake: gematcht > 0 ? gematcht : undefined, cur, note: gematcht > 0 ? "Orbit matched " + gematcht + " of " + v.einsatz + " € so far (" + teile + ")" : undefined, nachlesen: n });
   }
   const art = v.aufschlag ? "premium order" : "patient order";
@@ -438,7 +464,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
   // AB HIER kann die Order bei Orbit sein: nur eine Antwort des Tabs mit gesendet:false ist noch ein sicheres „nicht gesendet“.
-  const fertig = async (res) => { await merkeFertig(ctx, nr, res); return res; };
+  const fertig = async (res) => { await merkeFertig(ctx, nr, res); if (res && res.nachlesen) _eiligBis = Date.now() + STORNO_EILIG_GILT_MS; return res; };
   // Merker fuer das spaetere Nachlesen einer unsicheren Order mit Ticket: nur Nummern und Betraege, nichts vom Konto.
   const spaeter = (ticket, grenze) => ({ pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, ticket: String(ticket), wunsch: v.einsatz, grenze: Number(grenze) || null, bis: Date.now() + SPAETER_BIS_MS });
   const t0 = Date.now();
@@ -483,7 +509,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
       nachgelesen = w.nachgelesen;
       if (!bestaetigt) {
         const m = r2(stand.sizeMatched);
-        return await fertig({ status: "uncertain", reason: "Orbit: cancelling the unmatched rest NOT confirmed (" + String((s && (s.grund || s.error)) || "?").slice(0, 80) + ") — check Orbit, a resting order may still match", ticket,
+        return await fertig({ status: "uncertain", reason: "Orbit: cancelling the unmatched rest NOT confirmed (" + String((s && (s.grund || s.error)) || "?").slice(0, 80) + ") — check Orbit, a resting order may still match (the Agent keeps trying to cancel it)", ticket,
           odds: m > 0 && Number(stand.averagePrice) > 1 ? effektiv(Number(stand.averagePrice), 10000) : oddsMarkt, stake: m > 0 ? m : undefined, cur: fremdWaehrung(stand), note: m > 0 ? "Orbit matched " + m + " of " + v.einsatz + " € so far" : undefined,
           nachlesen: spaeter(ticket, grenze) });
       }
@@ -505,6 +531,9 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   }
 }
 
+// Steht bei Orbit noch der Rest einer beendeten Order, fragt die Engine alle paar Sekunden statt einmal je Minute (engine-sw.js nachlesenAlle).
+let _eiligBis = 0;
+export const nachlesenEilig = () => Date.now() < _eiligBis;
 // ---- Spaeter nachlesen (04.11.2026) ------------------------------------------------------------------------------------------------------------
 // Die Engine ruft das im Status-Takt hoechstens einmal je Minute (engine-sw.js nachlesenAlle). Unsichere Orders mit Merker werden bis 3 h nach dem
 // Senden in der Liste der laufenden Wetten gesucht. Endgueltig ist nur eine Zeile ohne Rest, BACK, dieselbe Auswahl: gematcht > 0 = placed mit dem
@@ -517,7 +546,7 @@ async function endstand(tabId, n) {
   const tickets = Array.isArray(n.tickets) && n.tickets.length ? n.tickets.map(String) : [String(n.ticket)];
   let gematcht = 0, summe = 0, cur, haupt = tickets[0], hoechst = -1, einzeln = null;
   for (const t of tickets) {
-    const o = await imTab(tabId, { art: "offen", marketId: n.marketId, offerId: t }, OFFEN_MS);
+    const o = await imTabFest(tabId, { art: "offen", marketId: n.marketId, offerId: t }, OFFEN_MS);
     if (!o || !o.ok || !Array.isArray(o.wetten)) return null;
     const z = o.wetten.filter((x) => x && String(x.offerId) === t);
     if (z.length !== 1) return null;
@@ -568,6 +597,13 @@ export async function nachlesen(ctx) {
   }
   for (const nr of offen) {
     const e = m[nr], n = e.res.nachlesen;
+    // 29.12.2026: Diese Order ist beendet, ein offener Rest gehoert weg: bei jedem Nachlesen stornieren, bis Orbit es annimmt. Das Script liest vorher; ist nichts mehr offen, geht nichts hinaus.
+    let offenerRest = false;
+    for (const t of Array.isArray(n.tickets) && n.tickets.length ? n.tickets.map(String) : [String(n.ticket)]) {
+      const s = await imTabFest(tab.id, { art: "storno", marketId: n.marketId, offerId: t }, STORNO_MS);
+      if (s && s.ok === true) { if (s.nichtsOffen !== true) ctx.log(`orbitxch: Storno nachgeholt · Order ${t}`); } else offenerRest = true;
+    }
+    if (offenerRest && jetzt - (Number(e.ts) || 0) < STORNO_EILIG_MS) _eiligBis = Date.now() + STORNO_EILIG_GILT_MS;
     const st = await endstand(tab.id, n);
     if (!st) continue;
     if (st.gematcht > 0 && !(st.schnitt >= Number(n.grenze) - 1e-6)) continue;
