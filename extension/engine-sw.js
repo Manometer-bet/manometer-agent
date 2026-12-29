@@ -288,6 +288,8 @@ async function pushStatus(b, cfgState, force) {
 let _busy = false;
 const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, venue, live, weg } eines langen Auftrags, der nebenher laeuft (geduldige Orbit-Order)
 const LANGE_MAX = 3;
+const AUFSCHLAG_GILT_MS = 60000;    // so lange trägt eine Zusage des Betreibers, gerechnet ab Ankunft nach der Uhr DIESES Rechners
+const AUFSCHLAG_MAX = 3;             // 29.12.2026: Aufschlag-Orders (p.aufschlag, books/orbitxch.js Punkt D) zählen für sich: Sie halten keine andere Wette auf
 const _retryAt = {};                 // proposalId -> fruehester naechster Versuch (ms)
 const _rejected = {};                // proposalId -> schon einmal als ungueltig gemeldet
 const RETRY_COOLDOWN_MS = 45000;
@@ -450,6 +452,12 @@ async function tick() {
     // 28.12.2026: Eine laufende Order, deren Vorschlag nicht mehr in der frischen Liste steht, hat der Betreiber zurückgezogen (bot-sidebar.js orbitWacht, z. B. weil die Fair-Quote gestiegen ist).
     // Der Adapter fragt das über ctx.zurueckgezogen ab. Nur eine gültige Antwort zählt; ein Netzfehler zieht nichts zurück.
     for (const id of Object.keys(_lange)) if (_lange[id] && !_lange[id].weg && !list.some((x) => x && x.proposalId === id)) _lange[id].weg = Date.now();
+    // 29.12.2026: Eine Aufschlag-Order gilt nur auf Zeit. Der Betreiber schickt denselben Vorschlag alle 20 s mit neuem aufschlag.gilt und neuer Signatur, solange EV und Pinnacle-Preis stimmen.
+    // Jede neuere Zusage (streng größer, darum lässt sich keine alte wiederholen) trägt 60 s ab Ankunft. Bleibt sie aus, storniert der Adapter.
+    for (const id of Object.keys(_lange)) {
+      const l = _lange[id], x = l && l.gilt > 0 && !l.weg ? list.find((y) => y && y.proposalId === id) : null, neu = x && x.aufschlag ? Number(x.aufschlag.gilt) || 0 : 0;
+      if (neu > l.gilt && String(x.executorId || "") === String(b.executorId) && (await verifySigned(x, b.secret))) { l.gilt = neu; l.giltBis = Date.now() + AUFSCHLAG_GILT_MS; }
+    }
     // Während des Wartens kann der Betreiber die App ausgeschaltet oder Bücher abgewählt haben, und die Vorgaben können neu sein. Es gilt, was JETZT steht.
     loc = await local();
     const cfgJetzt = _cfgState || { ok: false };
@@ -524,13 +532,15 @@ async function tick() {
       const pauseRest = CORE.pauseRest(p, cfg.wahl, versuche[venue], Date.now());
       if (pauseRest > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": pause at " + venue + ", " + Math.ceil(pauseRest / 1000) + " s left"); } continue; }
       // 09.12.2026: Die Pause laeuft ab dem ENDE des Versuchs. Eine geduldige Order an diesem Buch, die noch laeuft, ist nicht zu Ende: mit Pause wartet der Vorschlag.
-      if (Object.keys(_lange).some((k) => _lange[k] && _lange[k].venue === venue) && CORE.pauseRest(p, cfg.wahl, Date.now(), Date.now()) > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": patient order at " + venue + " still running (pause after it)"); } continue; }
+      if (Object.keys(_lange).some((k) => _lange[k] && _lange[k].venue === venue && !_lange[k].gilt) && CORE.pauseRest(p, cfg.wahl, Date.now(), Date.now()) > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": patient order at " + venue + " still running (pause after it)"); } continue; }
 
       // 09.12.2026: Ein langer Auftrag (Orbit vor dem Anpfiff: die Order steht bis zu ~3 min und wartet auf einen besseren Preis) laeuft nebenher, die
       // anderen Buecher warten nicht darauf. Hoechstens LANGE_MAX zugleich; darueber bleibt der Vorschlag liegen und kommt im naechsten Takt wieder.
       const lang = typeof adapter.lange === "function" && adapter.lange(p) === true;
       // 28.12.2026: Live zählt für sich, drei wartende Orders vor dem Anpfiff halten keine Live-Order auf.
-      if (lang && Object.keys(_lange).filter((k) => _lange[k] && _lange[k].live === (p.live === true)).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + LANGE_MAX + " patient orders running"); } continue; }
+      const aufschlag = lang && !!p.aufschlag && Number(p.aufschlag.gilt) > 0;
+      if (aufschlag && Object.keys(_lange).filter((k) => _lange[k] && _lange[k].gilt).length >= AUFSCHLAG_MAX) continue;
+      if (lang && !aufschlag && Object.keys(_lange).filter((k) => _lange[k] && !_lange[k].gilt && _lange[k].live === (p.live === true)).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + LANGE_MAX + " patient orders running"); } continue; }
       // 31.10.2026: Laufen zwei Kopien dieses Agents, setzt nur die erste (bridge.js /api/claim). Ohne Antwort wird nicht gesetzt: Der Vorschlag kommt beim nächsten Takt wieder.
       const anspruch = await bridgeAnspruch(b, p.proposalId);
       if (!anspruch.ok) {
@@ -539,10 +549,10 @@ async function tick() {
       }
       await lockSet(p.proposalId, "fired", { book: venue, eventId: String(p.bookRef.eventId), stake });
       const versuchVorher = versuche[venue];
-      await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
+      if (!aufschlag) await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
       if (lang) {
-        _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0 };
-        await log("patient order at " + venue + " runs alongside: " + p.proposalId);
+        _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0, gilt: aufschlag ? Number(p.aufschlag.gilt) : 0, giltBis: aufschlag ? Date.now() + AUFSCHLAG_GILT_MS : 0 };
+        await log((aufschlag ? "premium" : "patient") + " order at " + venue + " runs alongside: " + p.proposalId);
         setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { delete _lange[p.proposalId]; });
       } else await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher);
     }
@@ -556,12 +566,13 @@ async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher) {
   let res = null, threw = false;
   // Venue EXPLIZIT mitgeben: mystake/jackbit teilen sich ein Modul, dessen interne _brand-Variable
   // sonst dauerhaft "mystake" bleibt — jede Jackbit-Platzierung lief auf mystake.com (Fund 30.07.).
-  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue, zurueckgezogen: () => !!(_lange[p.proposalId] && _lange[p.proposalId].weg) })); }
+  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue, zurueckgezogen: () => { const l = _lange[p.proposalId]; return !!l && (!!l.weg || (l.gilt > 0 && Date.now() > l.giltBis)); } })); }
   catch (e) { threw = true; res = { reason: String((e && e.message) || e) }; await log("exception while placing (stays locked): " + res.reason); }
 
   const status = CORE.receiptStatus(res, threw);
   // Die Pause läuft ab dem Ende des Versuchs. „blocked“ hat das Buch nicht erreicht und zählt nicht, außer der Adapter hat dafür die Seite geöffnet (res.seite).
-  await nacheinander(async () => {
+  // 29.12.2026: Eine Aufschlag-Order, die niemand genommen hat, löst keine Pause aus. Nur eine gesetzte (oder unklare) zählt.
+  if (!(p.aufschlag && (status === "failed" || status === "blocked"))) await nacheinander(async () => {
     const versuche = (await store.get("engineLetzterVersuch", {})) || {};
     if (status !== "blocked" || (res && res.seite === true)) versuche[venue] = Date.now(); else if (versuchVorher != null) versuche[venue] = versuchVorher; else delete versuche[venue];
     await store.set("engineLetzterVersuch", versuche);
