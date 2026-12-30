@@ -249,7 +249,8 @@ async function lockState() { return (await store.get("engineFired", {})) || {}; 
 // darf sich nie ueberschneiden (sonst ginge eine Sperre still verloren und derselbe Vorschlag liefe zweimal): beide reihen sich in eine Kette.
 let _sperrKette = Promise.resolve();
 function sperrSchritt(f) { const lauf = _sperrKette.then(f); _sperrKette = lauf.catch(() => {}); return lauf; }
-async function lockSet(id, state, extra) { await sperrSchritt(async () => { const f = await lockState(); f[id] = Object.assign({ ts: Date.now(), state }, extra || {}); await store.set("engineFired", f); }); }
+// 30.12.2026: Welches Spiel und ob es eine Aufschlag-Order war, bleibt über alle Zustände erhalten (engine-core.js aufschlagSpiel).
+async function lockSet(id, state, extra) { await sperrSchritt(async () => { const f = await lockState(), alt = f[id]; f[id] = Object.assign({ ts: Date.now(), state }, alt && alt.spiel ? { spiel: alt.spiel, auf: alt.auf } : {}, extra || {}); await store.set("engineFired", f); }); }
 async function lockRelease(id, reason) { const weg = await sperrSchritt(async () => { const f = await lockState(); if (!f[id]) return false; delete f[id]; await store.set("engineFired", f); return true; }); if (weg) await log("lock released for " + id + " (" + reason + ")"); }
 
 // ---- Status/Receipts nach oben --------------------------------------------------------------------
@@ -289,6 +290,7 @@ let _busy = false;
 const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, venue, live, weg } eines langen Auftrags, der nebenher laeuft (geduldige Orbit-Order)
 const LANGE_MAX = 3;
 const AUFSCHLAG_GILT_MS = 60000;    // so lange trägt eine Zusage des Betreibers, gerechnet ab Ankunft nach der Uhr DIESES Rechners
+const AUFSCHLAG_ENDE_MS = 4000;      // 30.12.2026: so lange wartet eine andere Wette im selben Takt auf das Ende der Aufschlag-Order
 const AUFSCHLAG_MAX = 3;             // 29.12.2026: Aufschlag-Orders (p.aufschlag, books/orbitxch.js Punkt D) zählen für sich: Sie halten keine andere Wette auf
 const _retryAt = {};                 // proposalId -> fruehester naechster Versuch (ms)
 const _rejected = {};                // proposalId -> schon einmal als ungueltig gemeldet
@@ -419,15 +421,41 @@ function nebenarbeit(b, loc) {
 let _meldung = "", _meldungTs = 0;
 async function einmalMelden(text) { if (text === _meldung && Date.now() - _meldungTs < 60000) return; _meldung = text; _meldungTs = Date.now(); await log(text); }
 // Abgelaufen, bevor der Agent ihn gesehen hat: Der Betreiber erfährt es jetzt per Quittung. Sonst bliebe bei ihm alles gebucht und die Auswahl 36 h gesperrt, obwohl nie gesetzt wurde.
-async function abgelaufenMelden(b, p, grund) {
+function abgelaufenMelden(b, p, grund) { return ohneSetzenMelden(b, p, "not picked up in time: " + grund); }
+async function ohneSetzenMelden(b, p, reason) {
   const dazu = await nacheinander(async () => {
     const hist = (await store.get("engineReceipts", [])) || [];
     if (hist.some((r) => r && r.proposalId === p.proposalId)) return false;
-    hist.push(CORE.buildReceipt(p, { reason: "not picked up in time: " + grund }, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: "failed", stakeEur: null, latencyMs: 0, threw: false }));
+    hist.push(CORE.buildReceipt(p, { reason }, { now: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, status: "failed", stakeEur: null, latencyMs: 0, threw: false }));
     await store.set("engineReceipts", CORE.belegeKuerzen(hist, Date.now()));
     return true;
   });
   if (dazu) statusNebenbei(b, true);
+}
+// Rückzug und Zusage der laufenden Orders aus einer frischen Liste.
+async function langeAbgleich(b, list) {
+  // 28.12.2026: Eine laufende Order, deren Vorschlag nicht mehr in der frischen Liste steht, hat der Betreiber zurückgezogen (bot-sidebar.js orbitWacht, z. B. weil die Fair-Quote gestiegen ist).
+  // Der Adapter fragt das über ctx.zurueckgezogen ab. Nur eine gültige Antwort zählt; ein Netzfehler zieht nichts zurück.
+  for (const id of Object.keys(_lange)) if (_lange[id] && !_lange[id].weg && !list.some((x) => x && x.proposalId === id)) _lange[id].weg = Date.now();
+  // 29.12.2026: Eine Aufschlag-Order gilt nur auf Zeit. Der Betreiber schickt denselben Vorschlag alle 20 s mit neuem aufschlag.gilt und neuer Signatur, solange EV und Pinnacle-Preis stimmen.
+  // Jede neuere Zusage (streng größer, darum lässt sich keine alte wiederholen) trägt 60 s ab Ankunft. Bleibt sie aus, storniert der Adapter.
+  for (const id of Object.keys(_lange)) {
+    const l = _lange[id]; if (!l) continue;                // 30.12.2026: während der Prüfung davor beendet
+    const x = l.gilt > 0 && !l.weg ? list.find((y) => y && y.proposalId === id) : null, neu = x && x.aufschlag ? Number(x.aufschlag.gilt) || 0 : 0;
+    if (neu > l.gilt && String(x.executorId || "") === String(b.executorId) && (await verifySigned(x, b.secret))) { l.gilt = neu; l.giltBis = Date.now() + AUFSCHLAG_GILT_MS; }
+  }
+}
+// 30.12.2026: Setzt der Takt gerade bei einem anderen Buch (das kann 40 s dauern), holt er so lange keine Liste, und eine stehende Order sähe ihren Rückzug zu spät. Nur dann holt diese Wacht sie
+// alle 3 s selbst. Gesetzt wird hier nie etwas.
+const LANGE_WACHT_MS = 3000;
+let _setzt = false, _listeTs = 0, _wachtLaeuft = false;
+async function langeWacht() {
+  if (!_setzt || _wachtLaeuft || !Object.keys(_lange).length || Date.now() - _listeTs < LANGE_WACHT_MS - 200) return;
+  _wachtLaeuft = true;
+  try {
+    const b = await boot(), j = b && b.bridgeUrl ? await bridgeGet(b, "/api/proposals", VORSCHLAG_FRIST_MS) : null, list = j && Array.isArray(j.liste) ? j.liste : j;
+    if (Array.isArray(list)) { _listeTs = Date.now(); await langeAbgleich(b, list); }
+  } catch (_) {} finally { _wachtLaeuft = false; }
 }
 async function tick() {
   if (_busy) return; _busy = true;
@@ -450,15 +478,8 @@ async function tick() {
       if (j && Array.isArray(j.liste)) { list = j.liste; _vorschlagStand = String(j.stand || ""); _bridgeHielt = true; } else list = j;   // Dienst ohne langes Warten: die blanke Liste wie bisher
     } catch (e) { await einmalMelden("fetch failed: " + String((e && e.message) || e)); return; }
     if (!Array.isArray(list)) return;
-    // 28.12.2026: Eine laufende Order, deren Vorschlag nicht mehr in der frischen Liste steht, hat der Betreiber zurückgezogen (bot-sidebar.js orbitWacht, z. B. weil die Fair-Quote gestiegen ist).
-    // Der Adapter fragt das über ctx.zurueckgezogen ab. Nur eine gültige Antwort zählt; ein Netzfehler zieht nichts zurück.
-    for (const id of Object.keys(_lange)) if (_lange[id] && !_lange[id].weg && !list.some((x) => x && x.proposalId === id)) _lange[id].weg = Date.now();
-    // 29.12.2026: Eine Aufschlag-Order gilt nur auf Zeit. Der Betreiber schickt denselben Vorschlag alle 20 s mit neuem aufschlag.gilt und neuer Signatur, solange EV und Pinnacle-Preis stimmen.
-    // Jede neuere Zusage (streng größer, darum lässt sich keine alte wiederholen) trägt 60 s ab Ankunft. Bleibt sie aus, storniert der Adapter.
-    for (const id of Object.keys(_lange)) {
-      const l = _lange[id], x = l && l.gilt > 0 && !l.weg ? list.find((y) => y && y.proposalId === id) : null, neu = x && x.aufschlag ? Number(x.aufschlag.gilt) || 0 : 0;
-      if (neu > l.gilt && String(x.executorId || "") === String(b.executorId) && (await verifySigned(x, b.secret))) { l.gilt = neu; l.giltBis = Date.now() + AUFSCHLAG_GILT_MS; }
-    }
+    _listeTs = Date.now();
+    await langeAbgleich(b, list);
     // Während des Wartens kann der Betreiber die App ausgeschaltet oder Bücher abgewählt haben, und die Vorgaben können neu sein. Es gilt, was JETZT steht.
     loc = await local();
     const cfgJetzt = _cfgState || { ok: false };
@@ -542,20 +563,32 @@ async function tick() {
       const aufschlag = lang && !!p.aufschlag && Number(p.aufschlag.gilt) > 0;
       if (aufschlag && Object.keys(_lange).filter((k) => _lange[k] && _lange[k].gilt).length >= AUFSCHLAG_MAX) continue;
       if (lang && !aufschlag && Object.keys(_lange).filter((k) => _lange[k] && !_lange[k].gilt && _lange[k].live === (p.live === true)).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + LANGE_MAX + " patient orders running"); } continue; }
+      // 30.12.2026: Aufschlag-Order und eine andere Wette auf dasselbe Spiel (engine-core.js aufschlagSpiel). Die Order wird sofort zurückgezogen; ist sie in 4 s weg, geht es gleich weiter, sonst im nächsten Takt.
+      let doppelt = CORE.aufschlagSpiel(p, _lange, await lockState());
+      if (doppelt && doppelt.warte) {
+        for (const k of doppelt.warte) if (!_lange[k].weg) _lange[k].weg = Date.now();
+        if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": the premium order on this match is being cancelled first"); }
+        await Promise.race([Promise.all(doppelt.warte.map((k) => _lange[k] && _lange[k].ende)), new Promise((rs) => setTimeout(rs, AUFSCHLAG_ENDE_MS))]);
+        doppelt = CORE.aufschlagSpiel(p, _lange, await lockState());
+        if ((doppelt && doppelt.warte) || !CORE.validateProposal(p, Date.now(), {}).ok) { _vorschlagStand = ""; continue; }   // "": Die nächste Anfrage kommt sofort zurück
+      }
+      if (doppelt) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("NOT placed " + p.proposalId + ": " + doppelt.nein); await ohneSetzenMelden(b, p, doppelt.nein); } continue; }
       // 31.10.2026: Laufen zwei Kopien dieses Agents, setzt nur die erste (bridge.js /api/claim). Ohne Antwort wird nicht gesetzt: Der Vorschlag kommt beim nächsten Takt wieder.
       const anspruch = await bridgeAnspruch(b, p.proposalId);
       if (!anspruch.ok) {
         if (anspruch.andere) { await store.set("engineZweiteKopie", Date.now()); if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("NOT placed " + p.proposalId + ": a second copy of this Agent took the bet. Please remove the other copy."); } }
         continue;
       }
-      await lockSet(p.proposalId, "fired", { book: venue, eventId: String(p.bookRef.eventId), stake });
+      const spiel = CORE.spielKennungen(p);
+      await lockSet(p.proposalId, "fired", Object.assign({ book: venue, eventId: String(p.bookRef.eventId), stake }, spiel.length ? { spiel, auf: aufschlag } : {}));
       const versuchVorher = versuche[venue];
       if (!aufschlag) await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
       if (lang) {
-        _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0, gilt: aufschlag ? Number(p.aufschlag.gilt) : 0, giltBis: aufschlag ? Date.now() + AUFSCHLAG_GILT_MS : 0 };
+        const l = _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0, gilt: aufschlag ? Number(p.aufschlag.gilt) : 0, giltBis: aufschlag ? Date.now() + AUFSCHLAG_GILT_MS : 0, spiel, ende: null };
+        const wacht = setInterval(langeWacht, LANGE_WACHT_MS);
         await log((aufschlag ? "premium" : "patient") + " order at " + venue + " runs alongside: " + p.proposalId);
-        setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { delete _lange[p.proposalId]; });
-      } else await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher);
+        l.ende = setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { clearInterval(wacht); delete _lange[p.proposalId]; });
+      } else { _setzt = true; try { await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher); } finally { _setzt = false; } }
     }
   } finally { _busy = false; }
 }

@@ -45,6 +45,29 @@ export function adapterSetzt(adapter, sport) {
   if (s && typeof s === "object") return s[String(sport)] === true;
   return sport === "fb" || sport === "cs2";
 }
+// AUFSCHLAG-ORDER UND EINE ANDERE WETTE AUF DASSELBE SPIEL. Die Aufschlag-Order (p.aufschlag) steht bis zu 5 min. Geht eine andere Wette auf
+// das Spiel an dieses Konto, zieht der Betreiber die Order zurück. Ob sie im selben Moment noch jemand genommen hat, erfährt er erst mit der Quittung (er liest sie einmal je Minute); nachgestellt
+// lagen dann beide im Konto. Nur der Agent weiß es sofort. Darum: Die andere Wette wartet, bis die Order wirklich weg ist; wurde sie genommen oder ist das unklar, geht die zweite nicht raus.
+// Umgekehrt geht keine Aufschlag-Order raus, solange auf dem Spiel eine andere Order läuft oder eben eine Wette lag.
+// Welches Spiel, sagt das signierte Feld spiel (Kennungen: Pinnacle-Nummer, Zeile, Spiel-Nummer des Buchs). Ohne das Feld (Kombis, Arbitrage-Beine, ältere Betreiber) gilt die Regel nicht.
+// Wetten ohne Aufschlag untereinander entscheidet weiter allein der Betreiber. Nach AUFSCHLAG_WISSEN_MS kennt er die Quittung, dann gelten auch hier seine Sperren.
+// „fired“ ohne laufende Order: Der Agent wurde mitten darin neu gestartet. Dann steht sie womöglich noch, bis sie aufgeräumt ist (books/orbitxch.js nachlesen): AUFSCHLAG_OFFEN_MS ab dem Senden.
+export const AUFSCHLAG_WISSEN_MS = 90000, AUFSCHLAG_OFFEN_MS = 600000;
+export function spielKennungen(p) { return p && Array.isArray(p.spiel) ? p.spiel.map(String).filter((x) => x.length >= 3 && x.length <= 200).slice(0, 8) : []; }
+// laufend: { Vorschlag: { spiel, gilt } } (gilt > 0 = Aufschlag-Order) · sperren: { Vorschlag: { ts, state, spiel, auf } }. Rückgabe null, { warte: [Vorschläge] } oder { nein: Grund }.
+export function aufschlagSpiel(p, laufend, sperren) {
+  const ids = spielKennungen(p), auf = !!(p && p.aufschlag);
+  if (!ids.length) return null;
+  const selbes = (x) => !!x && Array.isArray(x.spiel) && x.spiel.some((y) => ids.indexOf(String(y)) >= 0);
+  const laeuft = Object.keys(laufend || {}).filter((k) => k !== p.proposalId && selbes(laufend[k]) && (auf || laufend[k].gilt > 0));
+  if (laeuft.length) return auf ? { nein: "another order on this match is running" } : { warte: laeuft };
+  for (const k of Object.keys(sperren || {})) {
+    const s = sperren[k];
+    if (k === p.proposalId || !selbes(s) || !(auf || s.auf === true) || ["placed", "uncertain", "fired"].indexOf(s.state) < 0) continue;
+    if (Number(p.tsCreated) < Number(s.ts) + (s.state === "fired" ? AUFSCHLAG_OFFEN_MS : AUFSCHLAG_WISSEN_MS)) return { nein: s.auf === true ? (s.state === "placed" ? "the premium order on this match was taken, no second bet" : "the premium order on this match is unclear, no second bet") : "there is already a bet on this match" };
+  }
+  return null;
+}
 // Setzt dieser Adapter Kombiwetten (mkt "parlay")? Nur, wer es selbst sagt (export const kombi = true).
 export function adapterKombi(adapter) { return !!(adapter && adapter.kombi === true); }
 // Beine eines Kombi-Vorschlags pruefen: 2 bis 12, je Bein Spiel-Nummer des Buchs, Tipp 1 / X / 2, Mindestquote > 1 und die
