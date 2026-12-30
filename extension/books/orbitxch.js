@@ -26,7 +26,7 @@
 
 const ORIGIN = "https://orbitxch.com", ORIGIN_WWW = "https://www.orbitxch.com";
 const TAB_MUSTER = [ORIGIN + "/*", ORIGIN_WWW + "/*"];
-const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-7";    // KERN wie im Script (1.2.97: -7 = Aufschlag-Order; 1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
+const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-8";    // KERN wie im Script (1.2.100: -8 = Eishockey und Baseball über MONEY_LINE; 1.2.97: -7 = Aufschlag-Order; 1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
 const PROVISION = 0.03;                                                // Orbit: 3 % auf den Netto-Gewinn (wie ORBIT_PROVISION im Operator)
 const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit minBetSize 7 €; 200 € = Grenze des Auftragswegs beim Operator
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
@@ -374,7 +374,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
       if (Date.now() >= bis) { ende = "time up"; break; }
       if (erstes) await sleep(Math.max(0, Math.min(erst, bis - Date.now()))); else await schlafe(Math.max(0, Math.min(GEDULD_TAKT_MS, bis - Date.now())));
       erstes = false;
-      const l = await imTabFest(tabId, { art: "lage", scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
+      const l = await imTabFest(tabId, { art: "lage", sport: v.sport, scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
       if (!l || !l.ok || !Array.isArray(l.wetten)) { if (weg()) { ende = RUECKZUG; break; } if (++fehler >= LAGE_FEHLER_MAX) { ende = "state not readable (" + String((l && (l.grund || l.error)) || "empty").slice(0, 60) + ")"; break; } continue; }
       fehler = 0;
       for (const o of orders) if (!o.fertig) uebernehmen(o, l.wetten, v);
@@ -582,7 +582,10 @@ export async function nachlesen(ctx) {
     else if (res.status === "uncertain" && res.nachlesen && res.nachlesen.ticket && jetzt < Number(res.nachlesen.bis)) { offen.push(nr); if (res.waise === true && mehr.vorschlag) aus.push(Object.assign({ proposalId: res.nachlesen.pid, res }, mehr)); }
   }
   if (!offen.length && !waisen.length) return aus;
-  const tab = (await offeneTabs())[0];
+  let tab = (await offeneTabs())[0];
+  // 30.12.2026: Eine verwaiste Order steht noch bei Orbit und niemand sieht nach ihr. Ohne offenen Tab blieb sie liegen, bis jemand Orbit öffnete. Nur für sie wird einer im Hintergrund geöffnet
+  // (wie beim Setzen); ist er offen, wird er wiederverwendet. Zum bloßen Nachlesen bleibt es beim vorhandenen Tab.
+  if (!tab && waisen.length) { const t = await seitenTab(ctx); if (t.error) { ctx.log("orbitxch: verwaiste Order wartet · " + t.error); return aus; } tab = { id: t.tabId }; }
   if (!tab || (await kernBereit(tab.id))) return aus;
   for (const nr of waisen) {
     const l = m[nr].lauf, tickets = l.tickets.map(String);
