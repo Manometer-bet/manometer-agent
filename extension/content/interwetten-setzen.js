@@ -16,7 +16,7 @@
 // sie gerade selbst zusammenstellen; seit 29.12.2026 gilt das 10 min, siehe ALTE TIPPS). Kontostand und Sitzungsdaten verlassen diesen Kern nie.
 (function (root) {
   "use strict";
-  var VERSION = "3";   // 2 = mit setzenKombi (25.10.2026); 3 = raeumt alte Tipps selbst weg (29.12.2026)
+  var VERSION = "4";   // 2 = mit setzenKombi (25.10.2026); 3 = raeumt alte Tipps selbst weg (29.12.2026); 4 = nur, wenn der ganze Schein weg darf (30.12.2026)
   var BEFEHL = { RequestLiveSubmit: 0, DoLiveSubmit: 1, RemoveBets: 2, AddBets: 3, SetSingleAmount: 7, SetCombiAmount: 9 };
   var NACHFRAGEN_MAX = 25;
 
@@ -39,6 +39,8 @@
   // { keepItems: true }), auch erst beim naechsten Laden. Unser RemoveBets war da schon durch, und der naechste Auftrag hielt den Tipp fuer fremd.
   // Jetzt: 1) Nach dem Speichern selbst abschliessen (clone mit keepItems false, wie die Seite bei „leeren“). 2) Vor jedem Auftrag nachsehen:
   // eigene Reste sofort raus; fremde Tipps, sobald sie RUHE_MS unveraendert liegen. Frischere bleiben, dann wird nichts gesendet.
+  // 30.12.2026 (Audit): Liegt etwas Frisches im Schein, bleibt ALLES liegen. Bis Kern 3 flogen die aelteren Tipps einzeln heraus, waehrend der
+  // Kontoinhaber gerade eine Kombi zusammenstellte (erster Tipp 11 min alt, zweiter neu: der erste war weg).
   // Braucht env.hole(pfad) → Promise<JSON>, env.merker { lesen, schreiben }. Ohne sie oder ohne lesbare Antwort gilt der alte Weg: AddBets prueft.
   var SCHEIN = "/v2/en/web/sportsbook/bettingslip", RUHE_MS = 10 * 60000, MERK_MS = 7 * 86400000, FRIST_MS = 5000;
   var LAEUFT = 1, GESPEICHERT = 5;   // submissionState dieser Schnittstelle: 0 offen, 1 laeuft, 5 gespeichert, 10 abgelehnt (nicht die Werte von /bettingslip/*)
@@ -64,10 +66,10 @@
     Object.keys(alt).forEach(function (k) { if (alt[k] && alt[k].eigen && jetzt - alt[k].t < MERK_MS) neu[k] = alt[k]; });
     ((s && s.ids) || []).forEach(function (k) { if (!neu[k]) neu[k] = alt[k] && !alt[k].eigen ? alt[k] : { t: jetzt }; });
     var darfWeg = function (k) { return !!neu[k] && (neu[k].eigen === true || jetzt - neu[k].t >= RUHE_MS); };
-    if (s && s.ids.length) {
-      var weg = s.ids.filter(darfWeg);
+    if (s && s.ids.length && s.ids.every(darfWeg)) {
+      var weg = s.ids;
       for (i = 0; i < weg.length; i++) { try { await befehl("RemoveBets", { outcomeId: Number(weg[i]) }); } catch (_) {} }
-      if (weg.length) s = await scheinLesen(env);
+      s = await scheinLesen(env);
       if (s && s.ids.length && s.ids.every(darfWeg)) { await neuerSchein(env); s = await scheinLesen(env); }
     }
     if (s && s.ids.length) { await merkerSchreiben(env, neu); return FREMD; }

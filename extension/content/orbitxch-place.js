@@ -20,7 +20,7 @@
 // art „lage“ liest Stand der eigenen Orders und das Preisbild in einem Zug. Live und ohne geduld bleibt alles wie in orbit-back-3.
 (() => {
   "use strict";
-  const KERN = "orbit-back-7";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-7: Aufschlag-Order, 29.12.2026; -6: live zur Mindestquote warten, 28.12.2026; -5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
+  const KERN = "orbit-back-8";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-7: Aufschlag-Order, 29.12.2026; -6: live zur Mindestquote warten, 28.12.2026; -5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
   if (window.__engineOrbit && window.__engineOrbit.kern === KERN) return;
 
   // Wie handleOrbitPlace (background.js): 3 % Provision auf den Netto-Gewinn, Grenzen des Auftragswegs, Orbits Preisleiter.
@@ -114,15 +114,19 @@
   const ZWEIWEG = { basket: "basketball", tennis: "tennis", icehockey: "ice hockey", volleyball: "volleyball", amfootball: "american football", baseball: "baseball" };
   // 16.12.2026 (orbit-back-5): scope „h1“ = Fussball 1. Halbzeit, Markt HALF_TIME „Half Time“ (gemessen im Konto: dieselben drei Laeufer und
   // Auswahl-Nummern wie Match Odds). Ohne scope oder „match“ wie bisher MATCH_ODDS. Jede andere Angabe hat books/orbitxch.js schon abgewiesen.
-  function marktTyp(a) { return a && a.scope === "h1" ? "HALF_TIME" : "MATCH_ODDS"; }
+  // Eishockey und Baseball führt Orbit nicht als MATCH_ODDS, sondern als MONEY_LINE „Moneyline“ (zwei Läufer Heim / Gast, inklusive
+  // Verlängerung; gemessen Krefeld – Bremerhaven, daneben „60 Minute 3 Way Match Odds“ mit „Tie“). Hier fehlte er: Jeder Versuch
+  // endete mit „no unique match odds market“. Welcher Markt es ist, sagt weiter die Markt-Nummer des Betreibers; Sportart, Läufer und Seite werden geprüft wie überall.
+  const GELDLINIE = { icehockey: true, baseball: true };
+  function marktTypen(a) { return a && a.scope === "h1" ? ["HALF_TIME"] : a && GELDLINIE[String(a.sport)] === true ? ["MATCH_ODDS", "MONEY_LINE"] : ["MATCH_ODDS"]; }
   async function marktLesen(a) {
     const r = await lies("event/details/" + encodeURIComponent(a.eventId));
     if (!r.ok || !r.j || !Array.isArray(r.j.marketCatalogues)) return { fehler: "Orbit: game " + a.eventId + " not readable (HTTP " + r.status + ")" };
-    const typ = marktTyp(a), typName = typ === "HALF_TIME" ? "half time" : "match odds";
-    const liste = r.j.marketCatalogues.filter((m) => m && m.description && m.description.marketType === typ);
-    if (liste.length !== 1) return { fehler: "Orbit: no unique " + typName + " market for game " + a.eventId };
-    const m = liste[0];
-    if (String(m.marketId) !== a.marketId) return { fehler: "Orbit: market " + a.marketId + " is not the " + typName + " market of game " + a.eventId };
+    const typen = marktTypen(a), typName = typen[0] === "HALF_TIME" ? "half time" : typen.length > 1 ? "match odds or moneyline" : "match odds";
+    const liste = r.j.marketCatalogues.filter((m) => m && m.description && typen.indexOf(m.description.marketType) >= 0);
+    if (!liste.length || typen.some((t) => liste.filter((m) => m.description.marketType === t).length > 1)) return { fehler: "Orbit: no unique " + typName + " market for game " + a.eventId };   // je Art höchstens einer
+    const m = liste.find((x) => String(x.marketId) === a.marketId);
+    if (!m) return { fehler: "Orbit: market " + a.marketId + " is not the " + typName + " market of game " + a.eventId };
     if (!m.event || String(m.event.id) !== a.eventId) return { fehler: "Orbit: market belongs to another game" };
     const basket = Object.prototype.hasOwnProperty.call(ZWEIWEG, String(a.sport));   // 2-Weg-Sieger (Name aus Basketball-Zeiten)
     if (basket) { if (!m.eventType || String(m.eventType.name).toLowerCase() !== ZWEIWEG[a.sport]) return { fehler: "Orbit: game is not " + ZWEIWEG[a.sport] }; }
@@ -204,7 +208,7 @@
     try { bild = await bildLesen(a); } catch (e) { return { fehler: "Orbit: price not readable (" + hinweisFehler(e) + ")" }; }
     if (bild.fehler) return { fehler: "Orbit: price not readable (" + bild.fehler + ")" };
     const d = bild.def;
-    if (d.marketType !== marktTyp(a) || String(d.eventId) !== a.eventId) return { fehler: "Orbit: price picture belongs to another market" };
+    if (marktTypen(a).indexOf(d.marketType) < 0 || String(d.eventId) !== a.eventId) return { fehler: "Orbit: price picture belongs to another market" };
     if (d.status !== "OPEN") return { fehler: "Orbit: market suspended (" + String(d.status).slice(0, 12) + ")" };
     if (typeof d.inPlay !== "boolean") return { fehler: "Orbit: in-play state not readable" };
     if (a.live === true && d.inPlay !== true) return { fehler: "Orbit: game is not in-play at Orbit — no live bet" };
@@ -296,7 +300,7 @@
     if (bild && !bild.fehler && bild.def) {
       const d = bild.def, z = bild.rc[String(a.selectionId)], lauf = Array.isArray(d.runners) ? d.runners.find((x) => x && String(x.id != null ? x.id : x.selectionId) === String(a.selectionId)) : null;
       const b0 = z && Array.isArray(z.bdatb) && z.bdatb[0] ? Number(z.bdatb[0].odds) : 0, l0 = z && Array.isArray(z.bdatl) && z.bdatl[0] ? Number(z.bdatl[0].odds) : 0;
-      markt = { passt: d.marketType === marktTyp(a) && String(d.eventId) === String(a.eventId), status: String(d.status), inPlay: d.inPlay === true,
+      markt = { passt: marktTypen(a).indexOf(d.marketType) >= 0 && String(d.eventId) === String(a.eventId), status: String(d.status), inPlay: d.inPlay === true,
         aktiv: !!(lauf && lauf.status === "ACTIVE") && !(z && z.locked === true), back: b0 > 1 ? b0 : null, lay: l0 > 1 ? l0 : null };
     }
     return { ok: true, wetten, markt, bildFehler: bild && bild.fehler ? String(bild.fehler).slice(0, 60) : null };
