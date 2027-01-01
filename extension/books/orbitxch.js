@@ -26,7 +26,7 @@
 
 const ORIGIN = "https://orbitxch.com", ORIGIN_WWW = "https://www.orbitxch.com";
 const TAB_MUSTER = [ORIGIN + "/*", ORIGIN_WWW + "/*"];
-const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-8";    // KERN wie im Script (1.2.100: -8 = Eishockey und Baseball über MONEY_LINE; 1.2.97: -7 = Aufschlag-Order; 1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
+const SCRIPT = "content/orbitxch-place.js", KERN = "orbit-back-10";    // KERN wie im Script (1.2.100: -8 = Eishockey und Baseball über MONEY_LINE; 1.2.97: -7 = Aufschlag-Order; 1.2.95: -6 = live bis zur Mindestquote warten; 1.2.94: -5 = Fussball 1. Halbzeit; 1.2.88: -2 = Fussball und Basketball; 1.2.89: -3 = + weitere 2-Weg-Sportarten; 1.2.92: -4 = geduldige Order)
 const PROVISION = 0.03;                                                // Orbit: 3 % auf den Netto-Gewinn (wie ORBIT_PROVISION im Operator)
 const MIN_EINSATZ = 7, MAX_EINSATZ = 200;                              // Orbit minBetSize 7 €; 200 € = Grenze des Auftragswegs beim Operator
 const BACK_FRIST_MS = 4000, LIVE_PUFFER_MS = 2500, LIVE_WARTEN_MAX_MS = 15000;   // so lange darf die Order matchen (ORBIT_BACK_FRIST_MS usw.)
@@ -36,6 +36,9 @@ const PING_MS = 5000, OFFEN_MS = 12000, STORNO_MS = 30000, SETZEN_MS = 40000, PR
 // Sperre weiter im Buch. Jetzt: abgelehnt = alle 4 s ein neuer Versuch (sofortige Order 20 s, wartende 90 s lang, sie haelt niemanden auf), danach im Status-Takt
 // alle 5 s, nach 10 min einmal je Minute, bis 3 h. Das Script liest vor jedem Storno und storniert nur einen offenen Rest dieser einen Order.
 const STORNO_WARTEND_MS = 90000, STORNO_EILIG_MS = 10 * 60000, STORNO_EILIG_GILT_MS = 15000;
+// Nach dem angenommenen Storno wird sofort und dann in diesen Abständen gelesen (vorher fest nach 1,2 s, dann alle
+// 2 s), und ein Rückzug weckt die wartende Order nach höchstens WECK_MS. Sonst wartet eine andere Wette auf dasselbe Spiel auf das Ende der Aufschlag-Order.
+const STORNO_LESEN_MS = [300, 500, 800, 1200, 2000, 2000], WECK_MS = 250, WEG_AB_MS = 2500;
 const NACHLESEN_MS = 20000, NACHLESEN_TAKT_MS = 2000, SPAETER_BIS_MS = 3 * 3600e3, KORREKTUR_GILT_MS = 24 * 3600e3;
 const MERKER = "orbitAuftraege", MERKER_MAX = 300, MERKER_TAGE_MS = 7 * 24 * 3600e3;
 // 09.12.2026 GEDULD (Abschnitt unten): ab 20 s Restzeit; Lage alle 5 s; 60 % der Zeit (hoechstens 2 min) zum besseren Preis; Schluss 8 s vor dem Ablauf
@@ -46,7 +49,12 @@ const GEDULD_RESERVE_MS = 8000, VOR_ANPFIFF_MS = 60000, FALL_STUFEN = 2, LAGE_FE
 // LIVE: die Order steht hoechstens 45 s (ab dem Senden, die Annahme-Verzoegerung zaehlt mit); ein Live-Vorschlag wird nur in den ersten 20 s angenommen, wie bisher.
 const AUFSCHLAG_ZUERST = false;
 const AUFSCHLAG_MS = 300000;                                           // 29.12.2026: eine Aufschlag-Order steht höchstens 5 min (Abschnitt GEDULD, Punkt D)
-const LIVE_GEDULD_MS = 45000, LIVE_ANNAHME_MS = 20000, TAB_BELEGT_MS = 1500, TAB_BELEGT_MAX = 4;
+const LIVE_GEDULD_MS = 45000, LIVE_ANNAHME_MS = 20000, TAB_BELEGT_MS = 300, TAB_BELEGT_MAX = 40, TAB_BELEGT_KURZ_MAX = 12;
+// Bis zu zehn Aufschlag-Orders stehen zugleich. Jede liest den Stand darum seltener, je mehr es sind (bis drei alle 5 s wie bisher, bei zehn alle 16 s): Orbit bekommt in der
+// Summe nicht mehr Abfragen als vorher bei drei. Rückzug und Ende hängen nicht daran, der Betreiber sieht Fair-Quote, Tor und Lay selbst. Der Tab sendet immer nur eine Order zugleich, mehrere reihen sich ein:
+// Aufschlag-Orders fragen alle 1,5 s nach (bis 18 s), jede andere Wette alle 0,3 s (bis 12 s) und hat Vorrang (_vorrang). Bisher fragte auch sie nur alle 1,5 s und gab nach 6 s auf: Live war sie damit
+// verloren, vor dem Anpfiff kam sie 45 s später. Den Preis prüft das Seiten-Script bei jedem Versuch neu.
+const AUFSCHLAG_LESEN_JE_MS = 1600, AUFSCHLAG_BELEGT_MS = 1500, AUFSCHLAG_BELEGT_MAX = 12;
 const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];   // Orbits Preisleiter (wie im Seiten-Script)
 
 export const id = "orbitxch";
@@ -222,19 +230,22 @@ async function wetteLesen(tabId, marketId, ticket) {
 // Rest einer Order stornieren und den Stand danach bestimmen. Ein neuer Storno nur, wenn Orbit den vorigen nicht angenommen hat. Rueckgabe { bestaetigt, stand, s, nachgelesen }.
 // (09.12.2026 aus setzenEinmal herausgezogen, damit die geduldige Order genau denselben Weg nimmt; Ablauf unveraendert.)
 async function restWeg(tabId, v, ticket, wt, ctx, dauer = NACHLESEN_MS) {
-  const lies = () => wetteLesen(tabId, v.marketId, ticket), storno = () => imTabFest(tabId, { art: "storno", marketId: v.marketId, offerId: ticket }, STORNO_MS, ctx);
-  let s = await storno();
+  const lies = () => wetteLesen(tabId, v.marketId, ticket), storno = (schnell) => imTabFest(tabId, Object.assign({ art: "storno", marketId: v.marketId, offerId: ticket }, schnell ? { schnell: true } : {}), STORNO_MS, ctx);
+  let s = await storno(true);
+  // 31.12.2026: Ein Rückzug wartet nur noch die Annahme-Verzögerung ab, nicht mehr das erste Lesen. Steht die Order so früh noch nicht im Buch, gleich noch einmal, höchstens dreimal.
+  for (let i = 0; i < 3 && s && s.fehlt === true; i++) { await sleep(1000); s = await storno(true); }
   let bestaetigt = !!(s && s.ok === true), stand = (s && s.danach) || (s && s.davor) || wt, nachgelesen = false;
   // Storno angenommen, Rest aber noch im Buch: nur noch einmal LESEN, kein zweiter Storno. In orbit-auftraege.ndjson zeigte das Lesen nach 1,2 s
   // bei 30 von 170 BACK-Stornos noch PLACED; zwei spaetere Lesungen (58 s) zeigten CANCELLED.
   if (!bestaetigt && s && s.angenommen === true) {
-    for (let i = 0; !bestaetigt && i < 3; i++) {
-      await sleep(2000);
+    for (let i = 0, fehlt = 0, seit = 0; !bestaetigt && i < STORNO_LESEN_MS.length; i++) {
+      await sleep(STORNO_LESEN_MS[i]); seit += STORNO_LESEN_MS[i];
       const n = await lies();
-      if (n.wette) { stand = n.wette; bestaetigt = !(Number(n.wette.sizeRemaining) > 0); }
-      else if (n.lesbar && !n.anzahl && !(Number(stand.sizeMatched) > 0)) { stand = Object.assign({}, stand, { sizeRemaining: 0, offerState: "GONE" }); bestaetigt = true; }
+      if (n.wette) { fehlt = 0; stand = n.wette; bestaetigt = !(Number(n.wette.sizeRemaining) > 0); }
+      else if (n.lesbar && !n.anzahl && !(Number(stand.sizeMatched) > 0) && ++fehlt >= 2 && seit >= WEG_AB_MS) { stand = Object.assign({}, stand, { sizeRemaining: 0, offerState: "GONE" }); bestaetigt = true; }   // eine fehlende Zeile gilt erst beim zweiten Mal und frühestens WEG_AB_MS nach dem Storno: Vorher kann ein genommener Teil noch unsichtbar sein
     }
   }
+  if (!bestaetigt && s && s.angenommen === true) s = Object.assign({}, s, { grund: "cancel not confirmed (rest " + r2(stand.sizeRemaining) + " €)" });
   // Pohang–Gamba, Unentschieden live: Orbit lehnte den Storno ab (HTTP 400), gemeldet
   // wurden 0,27 statt 10 €, der Rest wurde danach doch angenommen. Darum weiter LESEN, bis kein Rest mehr im Buch steht (angenommen, gestrichen
   // oder verfallen). Fehlt die Zeile, wird nichts geraten. 29.12.2026: Hat Orbit den Storno nicht angenommen, ist jede zweite Runde ein neuer Versuch.
@@ -291,7 +302,7 @@ async function restWeg(tabId, v, ticket, wt, ctx, dauer = NACHLESEN_MS) {
 //      merkt es beim naechsten Abruf (ctx.zurueckgezogen), der Rest wird sofort storniert. Die Fair-Quote selbst erfaehrt der Agent nie.
 // 29.12.2026 AUFSCHLAG:
 //
-//   D. Trägt der Vorschlag das signierte Feld aufschlag, ist die Mindestquote der Order-Preis: Markt plus 2, 5 oder 10 % nach Tiefe (bot-core.js orbitAufschlag beim Betreiber). Eine Order,
+//   D. Trägt der Vorschlag das signierte Feld aufschlag, ist die Mindestquote der Order-Preis: zwischen Back und Lay, nie über dem Lay (bot-core.js orbitAufschlag beim Betreiber). Eine Order,
 //      vor dem Anpfiff und live bis zu 5 min. Der Fall des Marktes beendet sie nicht (sie steht mit Absicht darüber), alle anderen Enden gelten: Markt nicht OPEN (Tor), Anpfiff, Auswahl
 //      nicht aktiv, Lage nicht lesbar. ZURÜCKZIEHEN kann der Betreiber hier auch vor dem Anpfiff. Dazu gilt die Order nur auf Zeit (aufschlag.gilt, rund 60 s): Der Betreiber verlängert,
 //      solange EV und Pinnacle-Preis da sind (engine-sw.js). Fällt er aus, storniert der Agent von selbst.
@@ -324,7 +335,14 @@ function zurueckgezogen(ctx) { try { return !!ctx && typeof ctx.zurueckgezogen =
 const summeGematcht = (orders) => r2(orders.reduce((s, o) => s + (Number(o.m) || 0), 0));
 const pct = (x) => (Number(x) > 0 ? Math.round(x * 1000) / 10 + " %" : "—");
 
+let _aufStehen = 0, _vorrang = 0;                                        // so viele Aufschlag-Orders stehen gerade; so viele andere Wetten sind gerade am Tab (solange fragt keine Aufschlag-Order)
 async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
+  if (!v.aufschlag) return await geduldLauf(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter);
+  _aufStehen++;
+  try { return await geduldLauf(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter); } finally { _aufStehen--; }
+}
+const leseTakt = (v) => (v.aufschlag ? Math.max(GEDULD_TAKT_MS, _aufStehen * AUFSCHLAG_LESEN_JE_MS) : GEDULD_TAKT_MS);
+async function geduldLauf(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   const t0 = Date.now(), grenze = Number(a1.grenze), B0 = Number(a1.roh) > 1 ? Number(a1.roh) : null;
   const neu = (a, stufe, wunsch) => ({ ticket: String(a.offerId), preis: Number(a.preis) || grenze, stufe, wunsch, m: 0, r: wunsch, avg: null, gelesen: false, fertig: false });
   const orders = [neu(a1, Number(a1.preis) > grenze + 1e-9 ? "besser" : "markt", v.einsatz)], o1 = orders[0];   // Stufe nach dem Preis: zur Mindestquote = „markt“
@@ -335,7 +353,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   let Bref = B0, Bhoch = B0 && B0 >= grenze - 1e-9 ? B0 : null, fehler = 0, ende = "", unsicher = "", ohneNachlesen = false, erstes = true;
   // Rueckzug durch den Betreiber: live und bei einer Aufschlag-Order (sonst bleibt es vor dem Anpfiff bei den Regeln oben).
   const weg = () => (v.live || v.aufschlag) && zurueckgezogen(ctx);
-  const schlafe = async (ms) => { if (!v.live && !v.aufschlag) return await sleep(ms); for (let r = ms; r > 0 && !weg(); r -= 1000) await sleep(Math.min(1000, r)); };
+  const schlafe = async (ms, ab = 0) => { if (!v.live && !v.aufschlag) return await sleep(ms); for (let r = ms; r > 0 && !(weg() && ms - r >= ab); r -= WECK_MS) await sleep(Math.min(WECK_MS, r)); };   // ab: vorher steht die Order noch nicht sicher im Buch
   // Live steht die Order erst nach der Annahme-Verzoegerung (betDelay) im Buch: vorher gibt es nichts zu lesen und nichts zu stornieren.
   const verz = v.live ? Math.max(0, Number(a1.betDelay) || 0) * 1000 : 0, erst = verz > 0 ? Math.min(LIVE_WARTEN_MAX_MS, Math.max(BACK_FRIST_MS, verz + LIVE_PUFFER_MS)) : BACK_FRIST_MS;
   const senden1 = (stufeX, betrag, auftragId) => imTab(tabId, { art: "setzen", auftragId, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: betrag, minOdds: v.minOdds, geduld: true, stufe: stufeX }, SETZEN_MS);
@@ -372,8 +390,9 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
   try {
     for (;;) {
       if (Date.now() >= bis) { ende = "time up"; break; }
-      if (erstes) await sleep(Math.max(0, Math.min(erst, bis - Date.now()))); else await schlafe(Math.max(0, Math.min(GEDULD_TAKT_MS, bis - Date.now())));
+      if (erstes) await schlafe(Math.max(0, Math.min(erst, bis - Date.now())), verz + 2 * WECK_MS); else await schlafe(Math.max(0, Math.min(leseTakt(v), bis - Date.now())));
       erstes = false;
+      if (weg()) { ende = RUECKZUG; break; }   // 31.12.2026: sofort stornieren, der Storno liest den Stand selbst
       const l = await imTabFest(tabId, { art: "lage", sport: v.sport, scope: v.scope, marketId: v.marketId, eventId: v.eventId, selectionId: v.selectionId, offerIds: orders.map((o) => o.ticket) }, OFFEN_MS);
       if (!l || !l.ok || !Array.isArray(l.wetten)) { if (weg()) { ende = RUECKZUG; break; } if (++fehler >= LAGE_FEHLER_MAX) { ende = "state not readable (" + String((l && (l.grund || l.error)) || "empty").slice(0, 60) + ")"; break; } continue; }
       fehler = 0;
@@ -415,6 +434,7 @@ async function geduldWarten(p, v, ctx, nr, tabId, bis, a1, fertig, spaeter) {
     try {
       const w = await restWeg(tabId, v, o.ticket, o.zeile || { offerId: o.ticket, side: "BACK", selectionId: v.selectionId, sizeMatched: o.m, sizeRemaining: o.r }, ctx, STORNO_WARTEND_MS);
       if (w.stand) uebernehmen(o, [w.stand], v);
+      if (o.fremd) { unsicher = unsicher || "Orbit: order " + o.ticket + " does not match the order sent — check Orbit"; ohneNachlesen = true; continue; }
       if (w.bestaetigt) { o.fertig = true; o.r = 0; } else grund = grund || String((w.s && (w.s.grund || w.s.error)) || "?").slice(0, 80);
     } catch (e) { grund = grund || String((e && e.message) || e).slice(0, 80); }
   }
@@ -464,15 +484,20 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
   // AB HIER kann die Order bei Orbit sein: nur eine Antwort des Tabs mit gesendet:false ist noch ein sicheres „nicht gesendet“.
-  const fertig = async (res) => { await merkeFertig(ctx, nr, res); if (res && res.nachlesen) _eiligBis = Date.now() + STORNO_EILIG_GILT_MS; return res; };
+  const fertig = async (res) => { if (res && zeiten) res.zeiten = zeiten; await merkeFertig(ctx, nr, res); if (res && res.nachlesen) _eiligBis = Date.now() + STORNO_EILIG_GILT_MS; return res; };
   // Merker fuer das spaetere Nachlesen einer unsicheren Order mit Ticket: nur Nummern und Betraege, nichts vom Konto.
   const spaeter = (ticket, grenze) => ({ pid: String(p.proposalId), marketId: v.marketId, selectionId: v.selectionId, ticket: String(ticket), wunsch: v.einsatz, grenze: Number(grenze) || null, bis: Date.now() + SPAETER_BIS_MS });
-  const t0 = Date.now();
+  const t0 = Date.now(); let zeiten = null;   // Dauer in ms bis zur Annahme durch Orbit, geht mit der Quittung (engine-core.js buildReceipt)
   const auftrag1 = Object.assign({ art: "setzen", auftragId: nr, armed: true, sport: v.sport, scope: v.scope, eventId: v.eventId, marketId: v.marketId, selectionId: v.selectionId, sel: v.sel, live: v.live, amount: v.einsatz, minOdds: v.minOdds },
     bis ? { geduld: true, stufe: AUFSCHLAG_ZUERST && !v.live && !v.aufschlag ? "besser" : "markt" } : {}, v.aufschlag ? { aufschlag: true } : {});
-  let a = await imTab(tabId, auftrag1, SETZEN_MS);
   // 28.12.2026: Live-Orders laufen jetzt nebeneinander, der Tab sendet aber immer nur eine zugleich. Ist er belegt (nichts gesendet), kurz warten statt absagen.
-  for (let i = 0; bis && i < TAB_BELEGT_MAX && a && a.gesendet === false && !a.error && /another order is running/.test(String(a.reason || "")) && !((v.live || v.aufschlag) && zurueckgezogen(ctx)); i++) { await sleep(TAB_BELEGT_MS); a = await imTab(tabId, auftrag1, SETZEN_MS); }
+  const belegtMs = v.aufschlag ? AUFSCHLAG_BELEGT_MS : TAB_BELEGT_MS, belegtMax = v.aufschlag ? AUFSCHLAG_BELEGT_MAX : bis ? TAB_BELEGT_MAX : TAB_BELEGT_KURZ_MAX;
+  const senden = async () => (v.aufschlag && _vorrang > 0 ? { gesendet: false, reason: "Orbit: another order is running in this tab — nothing sent" } : await imTab(tabId, auftrag1, SETZEN_MS));
+  let a; if (!v.aufschlag) _vorrang++;
+  try {
+    a = await senden();
+    for (let i = 0; i < belegtMax && a && a.gesendet === false && !a.error && /another order is running/.test(String(a.reason || "")) && !((v.live || v.aufschlag) && zurueckgezogen(ctx)); i++) { await sleep(belegtMs); a = await senden(); }
+  } finally { if (!v.aufschlag) _vorrang--; }
   if (a && a.gesendet === false && !a.error) {
     await vergiss(ctx, nr);
     const reason = a.fehltKern ? "Orbit: the page was reloaded before the order — nothing sent" : String(a.reason || "Orbit: not sent — nothing sent");
@@ -481,6 +506,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
     ctx.log("orbitxch: nicht gesendet · " + reason.slice(0, 200));
     return nein(reason, { odds: a.odds, cur: a.cur });
   }
+  if (a && a.gesendet === true && a.zeiten) zeiten = { konto: a.zeiten.konto, markt: a.zeiten.markt, bild: a.zeiten.bild, bereit: a.zeiten.bereit === true, senden: a.zeiten.senden, ganz: Date.now() - t0 };
   if (!a || a.error || a.gesendet !== true) return await fertig({ status: "uncertain", reason: "Orbit: no answer from the page while sending (" + String((a && a.error) || "empty") + ") — check Orbit" });
   const roh = Number(a.roh), grenze = Number(a.grenze), oddsMarkt = effektiv(roh);
   if (a.unklar) return await fertig({ status: "uncertain", reason: "Orbit: order UNCLEAR (" + String(a.grund || "?").slice(0, 100) + ") — check Orbit", odds: oddsMarkt });
@@ -489,8 +515,9 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
     return await fertig({ status: "failed", reason: "Orbit refused the order: " + String(a.grund || "?").slice(0, 140) });
   }
   if (a.ok !== true || !a.offerId) return await fertig({ status: "uncertain", reason: "Orbit: order accepted without an order number — check Orbit", odds: oddsMarkt });
-  const ticket = String(a.offerId);
+  const ticket = String(a.offerId), zt = a.zeiten || {};
   standMerken(true, "signed in");
+  ctx.log(`orbitxch: Order ${ticket} angenommen nach ${Date.now() - t0} ms · Konto ${zt.konto != null ? zt.konto : "?"} ms · Markt ${zt.markt != null ? zt.markt : "?"} ms · Preisbild ${zt.bild != null ? zt.bild : "?"} ms${zt.bereit ? " (Leitung stand bereit)" : ""} · Senden ${zt.senden != null ? zt.senden : "?"} ms`);
   if (bis) return await geduldWarten(p, v, ctx, nr, tabId, bis, a, fertig, spaeter);
   try {
     // Live: Orbit nimmt die Order erst nach der Annahme-Verzoegerung an (betDelay s) — vorher steht sie nicht im Buch
@@ -587,6 +614,9 @@ export async function nachlesen(ctx) {
   // (wie beim Setzen); ist er offen, wird er wiederverwendet. Zum bloßen Nachlesen bleibt es beim vorhandenen Tab.
   if (!tab && waisen.length) { const t = await seitenTab(ctx); if (t.error) { ctx.log("orbitxch: verwaiste Order wartet · " + t.error); return aus; } tab = { id: t.tabId }; }
   if (!tab || (await kernBereit(tab.id))) return aus;
+  // 31.12.2026: Sind es mehrere, zuerst alle zugleich stornieren, dann einzeln den Endstand lesen. Der Reihe nach stand die zehnte noch rund 25 s unbewacht.
+  // Danach 1,2 s warten wie bei einem einzelnen Storno: Orbit zeigt den Rest sonst noch als offen, und das Ergebnis hieße „unklar“.
+  if (waisen.length > 1) { await Promise.all(waisen.flatMap((nr) => m[nr].lauf.tickets.map((t) => imTab(tab.id, { art: "storno", marketId: m[nr].lauf.marketId, offerId: String(t), schnell: true }, STORNO_MS)))); await sleep(1200); }
   for (const nr of waisen) {
     const l = m[nr].lauf, tickets = l.tickets.map(String);
     for (const t of tickets) await imTab(tab.id, { art: "storno", marketId: l.marketId, offerId: t }, STORNO_MS);   // nichts offen = nichts zu tun (das Script prueft selbst)
