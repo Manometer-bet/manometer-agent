@@ -276,6 +276,17 @@ export function eigeneGrenze(stake, limits, heute) {
   if (l.maxDay != null && (Number(heute) || 0) + s > l.maxDay + 1e-9) return { fehler: "your own daily limit (" + l.maxDay + " €) would be exceeded" };
   return { stake: s };
 }
+// 31.12.2026: Eine normale Wette scheitert nur deshalb am eigenen Tageslimit, weil noch nicht genommene Aufschlag-Orders mitzählen? Dann: welche davon Platz machen, die ältesten zuerst.
+// null = auch ohne sie passt es nicht. Einfach weglassen dürfte man sie nicht, würden sie danach genommen, wäre die Grenze überschritten. heute = heute gesetzt plus alles Laufende.
+// Eine Order, deren Rückzug schon 8 s läuft (Orbit nimmt den Storno gerade nicht an), macht jetzt keinen Platz: Sie zählt weiter mit, weichen muss eine andere. Ein gewöhnlicher Storno dauert bis zu 3 s, live bis zu 11 s.
+// Ohne jetzt zählen auch die hängenden: So erkennt der Aufrufer, dass nur noch ein Storno im Weg steht.
+const AUFSCHLAG_HAENGT_MS = 8000;
+export function aufschlagPlatz(stake, limits, heute, laufend, jetzt) {
+  const alle = Object.keys(laufend || {}).filter((k) => laufend[k] && laufend[k].gilt > 0 && !(laufend[k].weg > 0 && jetzt - laufend[k].weg >= AUFSCHLAG_HAENGT_MS)).sort((a, b) => (laufend[b].weg ? 1 : 0) - (laufend[a].weg ? 1 : 0) || (Number(laufend[a].ts) || 0) - (Number(laufend[b].ts) || 0)), raus = [];
+  let summe = Number(heute) || 0;
+  for (const k of alle) { raus.push(k); summe -= Number(laufend[k].stake) || 0; if (!eigeneGrenze(stake, limits, summe).fehler) return raus; }
+  return null;
+}
 // 25.12.2026 (Audit 2.7): Gemerkt werden die letzten max Quittungen UND jede heute gesetzte oder unklare Wette. Vorher fielen gesetzte Wetten heraus, sobald genug andere
 // Quittungen (abgelehnt, abgelaufen) nachkamen — die Tagesgrenze zählte sie dann nicht mehr.
 export function belegeKuerzen(receipts, nowTs, max) {
@@ -354,5 +365,6 @@ export function buildReceipt(p, res, meta) {
     cur: (res && res.cur) || null,
     reason: (res && (res.reason || res.error)) || m.reason || null,
     latencyMs: m.latencyMs != null ? m.latencyMs : null,
+    ...(res && res.zeiten ? { zeiten: res.zeiten } : {}),   // 31.12.2026: Dauer je Abschnitt in ms (Orbit)
   };
 }

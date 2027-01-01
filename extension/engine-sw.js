@@ -291,7 +291,7 @@ const _lange = {};                   // 09.12.2026: proposalId -> { ts, stake, v
 const LANGE_MAX = 3;
 const AUFSCHLAG_GILT_MS = 60000;    // so lange trägt eine Zusage des Betreibers, gerechnet ab Ankunft nach der Uhr DIESES Rechners
 const AUFSCHLAG_ENDE_MS = 4000;      // 30.12.2026: so lange wartet eine andere Wette im selben Takt auf das Ende der Aufschlag-Order
-const AUFSCHLAG_MAX = 3;             // 29.12.2026: Aufschlag-Orders (p.aufschlag, books/orbitxch.js Punkt D) zählen für sich: Sie halten keine andere Wette auf
+const AUFSCHLAG_MAX = 10;            // 29.12.2026: Aufschlag-Orders (p.aufschlag, books/orbitxch.js Punkt D) zählen für sich: Sie halten keine andere Wette auf.
 const _retryAt = {};                 // proposalId -> fruehester naechster Versuch (ms)
 const _rejected = {};                // proposalId -> schon einmal als ungueltig gemeldet
 const RETRY_COOLDOWN_MS = 45000;
@@ -488,6 +488,7 @@ async function tick() {
     const fired = await lockState();
     const now = Date.now();
 
+    const platzGewartet = new Set();
     for (const p of list) {
       if (!p || !p.proposalId) continue;
       if (String(p.executorId || "") !== String(b.executorId)) continue;      // für jemand anderen
@@ -545,12 +546,16 @@ async function tick() {
       const wahl = CORE.wahlPruefen(p, cfg.wahl, stake);
       if (wahl.fehler) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("refused " + p.proposalId + ": " + wahl.fehler); } continue; }
       // 09.12.2026: Orders, die nebenher laufen (lang), haben noch keine Quittung — ihr Einsatz zaehlt fuer das eigene Tageslimit schon mit.
-      const imLauf = Object.keys(_lange).reduce((s, k) => s + (Number(_lange[k] && _lange[k].stake) || 0), 0);
-      const grenze = CORE.eigeneGrenze(wahl.stake, await store.get("engineLimits", null), CORE.heuteGesetzt((await store.get("engineReceipts", [])) || [], now) + imLauf);
-      if (grenze.fehler) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("refused " + p.proposalId + ": " + grenze.fehler); } continue; }
-      stake = grenze.stake;
+      const verbraucht = async () => CORE.heuteGesetzt((await store.get("engineReceipts", [])) || [], now) + Object.keys(_lange).reduce((s, k) => s + (Number(_lange[k] && _lange[k].stake) || 0), 0);
+      const limits = await store.get("engineLimits", null), eur = await verbraucht();
+      let grenze = CORE.eigeneGrenze(wahl.stake, limits, eur);
+      const platz = grenze.fehler && !p.aufschlag ? CORE.aufschlagPlatz(wahl.stake, limits, eur, _lange, Date.now()) : null;      // 31.12.2026: Aufschlag-Orders, die dafür weichen (weiter unten, wenn sonst nichts mehr dagegen spricht)
+      // Steht nur noch ein hängender Storno im Weg, wartet die Wette, solange sie gilt; nachgefragt wird alle 3 s (_bridgeHielt, siehe tickBurst). Abgelehnt bekäme sie beim Ablauf keine Quittung mehr und bliebe beim Betreiber gebucht.
+      if (grenze.fehler && !platz && !p.aufschlag && CORE.aufschlagPlatz(wahl.stake, limits, eur, _lange)) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": a premium order within your own daily limit is still being cancelled"); } _vorschlagStand = ""; _bridgeHielt = false; continue; }
+      if (grenze.fehler && !platz) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("refused " + p.proposalId + ": " + grenze.fehler); } continue; }
+      stake = platz ? stake : grenze.stake;
       // Pause je Buch aus dem Konto. Der Vorschlag bleibt liegen und kommt im nächsten Takt wieder; gesetzt wird er nur, solange er gilt, und nur über seiner Mindestquote.
-      const versuche = (await store.get("engineLetzterVersuch", {})) || {};
+      let versuche = (await store.get("engineLetzterVersuch", {})) || {};
       const pauseRest = CORE.pauseRest(p, cfg.wahl, versuche[venue], Date.now());
       if (pauseRest > 0) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": pause at " + venue + ", " + Math.ceil(pauseRest / 1000) + " s left"); } continue; }
       // 09.12.2026: Die Pause laeuft ab dem ENDE des Versuchs. Eine geduldige Order an diesem Buch, die noch laeuft, ist nicht zu Ende: mit Pause wartet der Vorschlag.
@@ -573,6 +578,17 @@ async function tick() {
         if ((doppelt && doppelt.warte) || !CORE.validateProposal(p, Date.now(), {}).ok) { _vorschlagStand = ""; continue; }   // "": Die nächste Anfrage kommt sofort zurück
       }
       if (doppelt) { if (!_rejected[p.proposalId]) { _rejected[p.proposalId] = true; await log("NOT placed " + p.proposalId + ": " + doppelt.nein); await ohneSetzenMelden(b, p, doppelt.nein); } continue; }
+      if (platz) {
+        for (const k of platz) if (_lange[k] && !_lange[k].weg) _lange[k].weg = Date.now();
+        if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + platz.length + " premium order(s) make room within your own daily limit"); }
+        // Je Durchgang einmal auf dieselbe Order warten: Mehrere wartende Wetten hielten sonst alle dahinter auf.
+        if (platz.some((k) => !platzGewartet.has(k))) { for (const k of platz) platzGewartet.add(k); await Promise.race([Promise.all(platz.map((k) => _lange[k] && _lange[k].ende)), new Promise((rs) => setTimeout(rs, AUFSCHLAG_ENDE_MS))]); }
+        grenze = CORE.eigeneGrenze(wahl.stake, limits, await verbraucht());
+        if (grenze.fehler || !CORE.validateProposal(p, Date.now(), {}).ok) { _vorschlagStand = ""; continue; }
+        stake = grenze.stake;
+        versuche = (await store.get("engineLetzterVersuch", {})) || {};      // War die Order schon zum Teil genommen, hat mit ihrem Ende die Pause am Buch begonnen
+        if (CORE.pauseRest(p, cfg.wahl, versuche[venue], Date.now()) > 0) continue;
+      }
       // 31.10.2026: Laufen zwei Kopien dieses Agents, setzt nur die erste (bridge.js /api/claim). Ohne Antwort wird nicht gesetzt: Der Vorschlag kommt beim nächsten Takt wieder.
       const anspruch = await bridgeAnspruch(b, p.proposalId);
       if (!anspruch.ok) {
