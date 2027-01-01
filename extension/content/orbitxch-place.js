@@ -20,12 +20,12 @@
 // art „lage“ liest Stand der eigenen Orders und das Preisbild in einem Zug. Live und ohne geduld bleibt alles wie in orbit-back-3.
 (() => {
   "use strict";
-  const KERN = "orbit-back-8";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-7: Aufschlag-Order, 29.12.2026; -6: live zur Mindestquote warten, 28.12.2026; -5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
+  const KERN = "orbit-back-10";            // Fassung dieses Scripts, muss zu books/orbitxch.js passen; eine neue Fassung ersetzt die alte im Tab (-9: Konto, Markt und Preis zugleich lesen, bereitstehende Preis-Leitung, schneller Storno, 31.12.2026; -7: Aufschlag-Order, 29.12.2026; -6: live zur Mindestquote warten, 28.12.2026; -5: Fussball 1. Halbzeit = Markt HALF_TIME, 16.12.2026; -4: geduldige Order vor dem Anpfiff, 09.12.2026; -3: + weitere 2-Weg-Sportarten, 15.11.2026; -2: + Basketball, 13.11.2026)
   if (window.__engineOrbit && window.__engineOrbit.kern === KERN) return;
+  try { if (window.__engineOrbit && typeof window.__engineOrbit.zu === "function") window.__engineOrbit.zu(); } catch (_) {}   // die abgelöste Fassung schließt ihre bereitstehende Leitung
 
   // Wie handleOrbitPlace (background.js): 3 % Provision auf den Netto-Gewinn, Grenzen des Auftragswegs, Orbits Preisleiter.
   const LIVE_LUFT = 0.02;                 // 28.12.2026: so weit darf der Markt live unter der Mindestquote liegen, damit die Order dort wartet
-  const AUFSCHLAG_WEIT = 0.13;            // 29.12.2026: 10 % Aufschlag plus Spielraum für einen Markt, der seit dem Vorschlag etwas gefallen ist
   const PROVISION = 0.03, MIN_EINSATZ = 7, MAX_EINSATZ = 200;
   const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];
   const LESEN_MS = 8000, SENDEN_MS = 15000, BILD_MS = 5000;
@@ -92,9 +92,11 @@
   const lies = (pfad) => api(pfad, { method: "GET", headers: kopf(false) });
   const hinweisFehler = (e) => String((e && e.message) || e).slice(0, 80);
 
+  let angemeldet = null;              // zuletzt gelesene Anmeldung: nur dann steht eine Preis-Leitung bereit (vorratAuf)
   // Anmeldung, Waehrung, Mindesteinsatz. account/info traegt auch den Kontonamen: gelesen wird nur die Waehrung.
   async function kontoLesen() {
     const [an, info, wg] = await Promise.all([lies("account/login/status"), lies("account/info"), lies("currency")]);
+    angemeldet = an.ok && an.j === true;
     if (an.status === 403) return { fehler: "Orbit: the site refuses this address (HTTP 403) — this tab needs a network exit Orbit allows" };
     if (!an.ok || an.j !== true) return { fehler: "Orbit: not signed in (sign in at orbitxch.com)" };
     const wKonto = info.ok && info.j && typeof info.j.currency === "string" ? info.j.currency.toUpperCase() : null;
@@ -150,35 +152,64 @@
 
   // Preisbild EINES Markts aus dem Socket (wie der Sammler: o → applicationType → Abo; erster Rahmen je Markt = marketDefinition + rc, Beleg HAR).
   // Das Anfangsbild kommt in Zehntelsekunden und stimmt mit einer laufenden Verbindung ueberein (Gegenprobe 16.09.). Nur lesen, danach zu.
-  function bildLesen(a) {
-    return new Promise((fertig) => {
-      let ws = null, ende = false, def = null; const rc = {};
-      const aus = (r) => { if (ende) return; ende = true; clearTimeout(t); try { if (ws) { ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); } } catch (_) {} fertig(r); };
-      const t = setTimeout(() => aus(def ? { def, rc } : { fehler: "no price picture within " + BILD_MS / 1000 + " s" }), BILD_MS);
-      const srv = String(Math.floor(Math.random() * 1000)).padStart(3, "0"), sess = Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
-      try { ws = new WebSocket("wss://" + location.host + "/customer/ws/multiple-market-prices/" + srv + "/" + sess + "/websocket"); }
-      catch (e) { aus({ fehler: hinweisFehler(e) }); return; }
-      ws.onmessage = (ev) => {
-        const s = typeof ev.data === "string" ? ev.data : "";
-        if (s === "o") {
-          ws.send(JSON.stringify([JSON.stringify([{ applicationType: "WEB" }])]));
-          ws.send(JSON.stringify([JSON.stringify([{ marketId: a.marketId, eventId: a.eventId, applicationType: "WEB" }])]));
-          return;
-        }
-        if (s[0] !== "a") return;
+  // Das Verbinden dauerte länger als
+  // das Bild selbst. Darum steht eine verbundene Leitung OHNE Markt bereit (vorrat). Jede wird genau einmal benutzt und danach ersetzt, das Bild kommt also weiter immer aus dem ersten
+  // Rahmen einer Leitung, die vorher kein Spiel hatte. Liefert sie nicht binnen VORRAT_FRIST_MS, öffnet sich zusätzlich eine neue wie bisher, und das erste Bild zählt. Nur beim Setzen;
+  // das Nachsehen einer stehenden Order (lage) öffnet wie vorher jedes Mal eine eigene. Sie steht nur, solange angemeldet
+  // gelesen wurde (eine Leitung von vor der Anmeldung wäre die eines Gastes), und höchstens VORRAT_ALT_MS.
+  const VORRAT_FRIST_MS = 250, VORRAT_ALT_MS = 10 * 60000;
+  let vorrat = null;
+  function leitungAuf() {
+    const srv = String(Math.floor(Math.random() * 1000)).padStart(3, "0"), sess = Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
+    const l = { ws: new WebSocket("wss://" + location.host + "/customer/ws/multiple-market-prices/" + srv + "/" + sess + "/websocket"), seit: Date.now(), offen: false, beiOffen: null, beiRahmen: null, beiEnde: null };
+    const tot = (grund) => { leitungZu(l); if (vorrat === l) vorrat = null; if (l.beiEnde) l.beiEnde(grund); };
+    l.ws.onmessage = (ev) => {
+      const s = typeof ev.data === "string" ? ev.data : "";
+      if (s === "o") { l.offen = true; try { l.ws.send(JSON.stringify([JSON.stringify([{ applicationType: "WEB" }])])); if (l.beiOffen) l.beiOffen(); } catch (_) { tot("price socket failed"); } return; }
+      if (s[0] === "c") { tot("price socket closed"); return; }
+      if (s[0] === "a" && l.beiRahmen) l.beiRahmen(s);
+    };
+    l.ws.onclose = () => tot("price socket closed");
+    l.ws.onerror = () => tot("price socket failed");
+    return l;
+  }
+  function leitungZu(l) { clearTimeout(l.ende); try { l.ws.onmessage = l.ws.onclose = l.ws.onerror = null; l.ws.close(); } catch (_) {} }
+  function vorratWeg() { if (vorrat) leitungZu(vorrat); vorrat = null; }
+  function vorratAuf() {
+    if (vorrat && Date.now() - vorrat.seit < (vorrat.offen ? VORRAT_ALT_MS : 2 * BILD_MS)) return;   // kam nie eine Verbindung zustande: neu
+    vorratWeg();
+    try { const l = vorrat = leitungAuf(); l.ende = setTimeout(() => { if (vorrat === l) vorratWeg(); }, VORRAT_ALT_MS); } catch (_) { vorrat = null; }   // schließt sich von selbst, auch wenn niemand mehr fragt
+  }
+  // Rueckgabe { erst, stand, zu }: erst = Promise des ersten Bilds { def, rc } oder { fehler }; stand() = das Bild von jetzt (spaetere Rahmen eingerechnet, fehlende Felder gelten
+  // weiter wie im Sammler) oder null, wenn die Leitung inzwischen weg ist; zu() schliesst.
+  function bildStrom(a, eilig) {
+    let def = null, fertig = false, neuAuf = false, melde = null, t = 0, t2 = 0; const rc = {}, alle = [];
+    const erst = new Promise((r) => { melde = r; });
+    const aus = (r) => { if (fertig) return; fertig = true; clearTimeout(t); clearTimeout(t2); melde(r); };
+    const zu = () => { fertig = true; clearTimeout(t); clearTimeout(t2); for (const l of alle.splice(0)) leitungZu(l); };
+    const nimm = (l, frisch) => {
+      alle.push(l);
+      l.beiRahmen = (s) => {
         let arr; try { arr = JSON.parse(s.slice(1)); } catch (_) { return; }
         for (const str of arr) {
           let m; try { m = JSON.parse(str); } catch (_) { continue; }
           if (!m || String(m.id) !== a.marketId) continue;
-          if (m.marketDefinition) def = m.marketDefinition;
-          if (Array.isArray(m.rc)) for (const x of m.rc) if (x && x.id != null) rc[String(x.id)] = x;
+          if (m.marketDefinition) def = Object.assign({}, def || {}, m.marketDefinition);
+          if (Array.isArray(m.rc)) for (const x of m.rc) if (x && x.id != null) rc[String(x.id)] = Object.assign({}, rc[String(x.id)] || {}, x);
         }
-        if (def && (def.status !== "OPEN" || Object.keys(rc).length)) aus({ def, rc });
+        if (!fertig && def && (def.status !== "OPEN" || Object.keys(rc).length)) { for (const x of alle.splice(0)) if (x !== l) leitungZu(x); alle.push(l); aus({ def, rc, bereit: !frisch }); }
       };
-      ws.onclose = () => aus({ fehler: "price socket closed" });
-      ws.onerror = () => aus({ fehler: "price socket failed" });
-    });
+      l.beiEnde = (grund) => { const i = alle.indexOf(l); if (i >= 0) alle.splice(i, 1); if (fertig) return; if (!neuAuf) neu(); else if (!alle.length) aus({ fehler: grund }); };
+      const abo = () => l.ws.send(JSON.stringify([JSON.stringify([{ marketId: a.marketId, eventId: a.eventId, applicationType: "WEB" }])]));
+      if (l.offen) { try { abo(); } catch (_) { leitungZu(l); l.beiEnde("price socket failed"); } } else l.beiOffen = abo;
+    };
+    const neu = () => { if (neuAuf || fertig) return; neuAuf = true; let l; try { l = leitungAuf(); } catch (e) { if (!alle.length) aus({ fehler: hinweisFehler(e) }); return; } nimm(l, true); };
+    t = setTimeout(() => aus(def ? { def, rc } : { fehler: "no price picture within " + BILD_MS / 1000 + " s" }), BILD_MS);
+    const v = eilig && vorrat && Date.now() - vorrat.seit < VORRAT_ALT_MS ? vorrat : null;
+    if (v) { vorrat = null; t2 = setTimeout(neu, VORRAT_FRIST_MS); nimm(v, false); } else neu();
+    return { erst, stand: () => (def && alle.length ? { def, rc } : null), zu };
   }
+  function bildLesen(a) { const b = bildStrom(a); return b.erst.then((r) => { b.zu(); return r; }); }
 
   // Alles vor dem Senden. Rueckgabe { grenze, roh } oder { fehler, odds?, cur? }.
   // MINDESTQUOTE: p.minOdds ist EFFEKTIV (nach 3 % Provision), wie in handleOrbitPlace und im Board. Geprueft und gesetzt wird der ROHE Preis:
@@ -189,7 +220,7 @@
   // a.geduld auch live, aber nur, wenn der Markt hoechstens LIVE_LUFT (2 %) unter der Mindestquote liegt.
   // Weiter weg oder ohne Back-Preis bleibt es live bei der Absage.
   // a.aufschlag = Order bewusst über dem Markt, vor dem Anpfiff und live.
-  // Der Preis kommt vom Betreiber (Mindestquote). Ohne Back-Preis oder mehr als AUFSCHLAG_WEIT über dem Markt (der Markt ist inzwischen weggelaufen) wird nichts gesendet.
+  // Der Preis kommt vom Betreiber (Mindestquote). Ohne Back-Preis, ohne Lay-Preis oder über dem Lay wird nichts gesendet: Darüber nimmt sie niemand (31.12.2026, vorher höchstens 13 % über dem Markt).
   async function pruefen(a) {
     const auf = a.aufschlag === true, geduld = a.geduld === true, liveGeduld = geduld && a.live === true && !auf;
     const einsatz = Math.round(Number(a.amount) * 100) / 100, minEff = Number(a.minOdds);
@@ -198,14 +229,21 @@
     if (!(minEff > 1)) return { fehler: "Orbit: minimum odds missing" };
     const grenze = leiterAuf(rohMin(minEff));
     if (!(grenze >= 1.01) || !aufLeiter(grenze)) return { fehler: "Orbit: no price for min " + minEff };
+    // 31.12.2026: Das Preisbild wird zugleich mit Konto und Markt gelesen, nicht mehr danach. Geprüft wird in derselben Reihenfolge wie vorher. Dauern Konto und Markt länger, läuft die
+    // Leitung weiter: Es zählt der Preis im Moment des Sendens (stand), nicht der erste.
+    const t0 = Date.now(), strom = bildStrom(a, true), zeiten = {}; strom.erst.then((r) => { zeiten.bild = Date.now() - t0; if (r.bereit === true) zeiten.bereit = true; });
     let konto, markt, bild;
-    try { [konto, markt] = await Promise.all([kontoLesen(), marktLesen(a)]); }
-    catch (e) { return { fehler: "Orbit: account or game not readable (" + hinweisFehler(e) + ")" }; }
-    if (konto.fehler) return konto;
-    if (markt.fehler) return markt;
-    if (einsatz < konto.min) return { fehler: "Orbit: stake " + einsatz + " € below the account minimum " + konto.min + " €" };
-    if (einsatz > konto.max) return { fehler: "Orbit: stake " + einsatz + " € above the account maximum " + konto.max + " €" };
-    try { bild = await bildLesen(a); } catch (e) { return { fehler: "Orbit: price not readable (" + hinweisFehler(e) + ")" }; }
+    try {
+      try { [konto, markt] = await Promise.all([kontoLesen().finally(() => { zeiten.konto = Date.now() - t0; }), marktLesen(a).finally(() => { zeiten.markt = Date.now() - t0; })]); }
+      catch (e) { return { fehler: "Orbit: account or game not readable (" + hinweisFehler(e) + ")" }; }
+      if (konto.fehler) return konto;
+      if (markt.fehler) return markt;
+      if (einsatz < konto.min) return { fehler: "Orbit: stake " + einsatz + " € below the account minimum " + konto.min + " €" };
+      if (einsatz > konto.max) return { fehler: "Orbit: stake " + einsatz + " € above the account maximum " + konto.max + " €" };
+      bild = await strom.erst;
+      if (!bild.fehler) bild = strom.stand() || await bildLesen(a);
+    } catch (e) { return { fehler: "Orbit: price not readable (" + hinweisFehler(e) + ")" }; }
+    finally { strom.zu(); }
     if (bild.fehler) return { fehler: "Orbit: price not readable (" + bild.fehler + ")" };
     const d = bild.def;
     if (marktTypen(a).indexOf(d.marketType) < 0 || String(d.eventId) !== a.eventId) return { fehler: "Orbit: price picture belongs to another market" };
@@ -220,12 +258,12 @@
     const lb = Array.isArray(zeile.bdatl) ? zeile.bdatl[0] : null, lay = lb && Number(lb.odds) > 1 ? Number(lb.odds) : null;
     const tiefe = [].concat(Array.isArray(zeile.bdatb) ? zeile.bdatb : [], Array.isArray(zeile.bdatl) ? zeile.bdatl : []).reduce((s, x) => s + (x && Number(x.amount) > 0 ? Number(x.amount) : 0), 0);
     if (auf && !(roh > 1)) return { fehler: "Orbit: no back price for " + a.sel + " (premium order)" };
-    if (auf && grenze > roh * (1 + AUFSCHLAG_WEIT) + 1e-9) return { fehler: "Orbit: market moved away, back " + roh + " against the premium price " + grenze, odds: eff(roh) };
+    if (auf && !(lay > 0 && grenze <= lay + 1e-9)) return { fehler: "Orbit: market moved away, " + (lay ? "lay " + lay : "no lay price") + " against the premium price " + grenze, odds: eff(roh) };
     if (!geduld || liveGeduld) {
       if (!(roh > 1)) return { fehler: "Orbit: no back price for " + a.sel };
       if (liveGeduld ? eff(roh) < minEff * (1 - LIVE_LUFT) - 1e-9 : roh < grenze - 1e-9) return { fehler: "Orbit back " + roh + " (" + eff(roh) + " after commission) below min " + minEff.toFixed(2), odds: eff(roh) };
     }
-    return { grenze, roh: roh > 1 ? roh : null, einsatz, lay, tiefe: Math.round(tiefe) };
+    return { grenze, roh: roh > 1 ? roh : null, einsatz, lay, tiefe: Math.round(tiefe), zeiten };
   }
 
   async function setzen(a) {
@@ -240,11 +278,12 @@
     // Seite fest BACK: dieses Script kennt keinen anderen Auftrag. persistenceType LAPSE: was beim Anpfiff nicht gefuellt ist, verfaellt bei Orbit von selbst.
     const wette = { selectionId: Number(a.selectionId), handicap: 0, price: preis, size: g.einsatz, side: "BACK", betUuid, betType: "EXCHANGE", netPLBetslipEnabled: false, netPLMarketPageEnabled: true,
       quickStakesEnabled: true, confirmBetsEnabled: false, applicationType: "WEB", mobile: false, isEachWay: false, eachWayData: {}, page: "multi-market", persistenceType: "LAPSE", placedUsingEnterKey: false };
-    const auch = { gesendet: true, grenze: g.grenze, roh: g.roh, einsatz: g.einsatz, preis, lay: g.lay, tiefe: g.tiefe };
+    const auch = { gesendet: true, grenze: g.grenze, roh: g.roh, einsatz: g.einsatz, preis, lay: g.lay, tiefe: g.tiefe, zeiten: g.zeiten };
     if (plan) Object.assign(auch, { k: plan.k, schlange: plan.schlange });
-    let r;
+    let r; const tSenden = Date.now();
     try { r = await api("placeBets", { method: "POST", headers: kopf(true), body: JSON.stringify({ [a.marketId]: [wette] }) }, SENDEN_MS); }
     catch (e) { return Object.assign(auch, { unklar: true, grund: "no answer while sending (" + hinweisFehler(e) + ")" }); }
+    g.zeiten.senden = Date.now() - tSenden;   // nur Dauer in ms, fuer das Protokoll
     // Ausdrueckliche Absage: 4xx (gemessen 405 {"code":405} = nicht angemeldet; 403 = Leitung) und status FAIL (gemessen WALLET_NOT_ENOUGH_MONEY_EXCEPTION).
     if (r.status >= 400 && r.status < 500) return Object.assign(auch, { abgelehnt: true, grund: r.status === 405 ? "not signed in (HTTP 405)" : "HTTP " + r.status });
     const x = r.j && r.j[a.marketId];
@@ -256,33 +295,41 @@
     return Object.assign(auch, { ok: true, offerId: String(ids[0]), betDelay: Number(x.betDelay) || 0 });
   }
 
+  // Offener Rest einer Zeile. Fehlt das Feld, aus den übrigen Beträgen gerechnet; fehlen auch die, null: Die Zeile gilt dann als noch nicht da, nie als „nichts offen“.
+  function restVon(b) {
+    const z = (x) => Number(x) || 0, r = b.sizeRemaining != null ? Number(b.sizeRemaining) : b.sizePlaced != null ? Math.max(0, Math.round((Number(b.sizePlaced) - z(b.sizeMatched) - z(b.sizeCancelled) - z(b.sizeLapsed) - z(b.sizeVoided)) * 100) / 100) : NaN;
+    return Number.isFinite(r) ? r : null;
+  }
   // Nur diese Felder einer Wette verlassen den Tab (die rohe Zeile traegt u. a. betUuid und Spielnamen).
   function kurz(b) {
     return { offerId: b.offerId != null ? String(b.offerId) : null, marketId: b.marketId, selectionId: b.selectionId, side: b.side, price: Number(b.price), averagePrice: Number(b.averagePrice) || null,
-      sizePlaced: Number(b.sizePlaced) || 0, sizeMatched: Number(b.sizeMatched) || 0, sizeRemaining: Number(b.sizeRemaining) || 0, sizeCancelled: Number(b.sizeCancelled) || 0,
+      sizePlaced: Number(b.sizePlaced) || 0, sizeMatched: Number(b.sizeMatched) || 0, sizeRemaining: restVon(b) || 0, sizeCancelled: Number(b.sizeCancelled) || 0,
       sizeLapsed: Number(b.sizeLapsed) || 0, offerState: b.offerState || null, currency: typeof b.currency === "string" ? b.currency : null };
   }
   async function wetteLesen(marketId, offerId) {
     let r; try { r = await lies("currentBets"); } catch (e) { return { ok: false, grund: "currentBets: " + hinweisFehler(e) }; }
     if (!r.ok || !Array.isArray(r.j)) return { ok: false, grund: "currentBets HTTP " + r.status };
-    return { ok: true, roh: r.j.filter((b) => b && String(b.marketId) === String(marketId) && String(b.offerId) === String(offerId)) };
+    return { ok: true, roh: r.j.filter((b) => b && String(b.marketId) === String(marketId) && String(b.offerId) === String(offerId) && restVon(b) != null) };
   }
   async function offen(a) { const o = await wetteLesen(a.marketId, a.offerId); return o.ok ? { ok: true, wetten: o.roh.map(kurz) } : o; }
   // Rest stornieren: Wette aus currentBets, betType dazu (Form aus Orbits Seiten-Code, in orbit-auftraege.ndjson 162-mal bestaetigt). Nur diese eine Order.
+  // 31.12.2026: a.schnell (books/orbitxch.js restWeg): nach dem angenommenen Storno sofort lesen statt nach 1,2 s. Ist der Rest noch da oder fehlt die Zeile, liest der Service Worker weiter
+  // (seine Zeitgeber bremst Chrome nicht); eine fehlende Zeile gilt hier nie als Beleg.
   async function storno(a) {
     const o = await wetteLesen(a.marketId, a.offerId);
     if (!o.ok) return o;
-    if (o.roh.length !== 1) return { ok: false, grund: "order " + a.offerId + " not uniquely among the current bets" };
+    if (o.roh.length !== 1) return { ok: false, fehlt: o.roh.length === 0, grund: "order " + a.offerId + " not uniquely among the current bets" };
     const b = o.roh[0], davor = kurz(b);
     if (!(davor.sizeRemaining > 0)) return { ok: true, nichtsOffen: true, danach: davor };
     let r; try { r = await api("cancelBets", { method: "POST", headers: kopf(true), body: JSON.stringify({ [a.marketId]: [Object.assign({}, b, { betType: "EXCHANGE" })] }) }, SENDEN_MS); }
     catch (e) { return { ok: false, davor, grund: "no answer to the cancel (" + hinweisFehler(e) + ")" }; }
     const x = r.j && r.j[a.marketId], angenommen = r.ok && !(x && x.status && x.status !== "OK");
     if (!angenommen) return { ok: false, davor, grund: "cancel refused (HTTP " + r.status + (x && x.status ? " " + String(x.status).slice(0, 12) : "") + ")" };
-    await warte(1200);
+    if (a.schnell !== true) await warte(1200);
     const n = await wetteLesen(a.marketId, a.offerId);
     const d = n.ok && n.roh.length === 1 ? kurz(n.roh[0]) : null;
     if (d && !(d.sizeRemaining > 0)) return { ok: true, angenommen, danach: d };
+    if (a.schnell === true) return { ok: false, angenommen, davor, danach: d, grund: "cancel accepted, not confirmed yet" };
     // Ganz aus currentBets verschwunden: weg, solange nichts gefuellt war. War etwas gefuellt, bliebe die Zeile stehen — dann ist der Stand unklar.
     if (n.ok && n.roh.length === 0 && !(davor.sizeMatched > 0)) return { ok: true, angenommen, danach: Object.assign(davor, { sizeRemaining: 0, sizeCancelled: davor.sizeRemaining, offerState: "GONE" }) };
     return { ok: false, angenommen, davor, danach: d, grund: "cancel not confirmed (rest " + (d ? d.sizeRemaining : "?") + " €)" };
@@ -295,7 +342,7 @@
     let r, bild;
     try { [r, bild] = await Promise.all([lies("currentBets"), bildLesen(a)]); } catch (e) { return { ok: false, grund: "currentBets: " + hinweisFehler(e) }; }
     if (!r.ok || !Array.isArray(r.j)) return { ok: false, grund: "currentBets HTTP " + r.status };
-    const wetten = r.j.filter((b) => b && String(b.marketId) === String(a.marketId) && ids.indexOf(String(b.offerId)) >= 0).map(kurz);
+    const wetten = r.j.filter((b) => b && String(b.marketId) === String(a.marketId) && ids.indexOf(String(b.offerId)) >= 0 && restVon(b) != null).map(kurz);
     let markt = null;
     if (bild && !bild.fehler && bild.def) {
       const d = bild.def, z = bild.rc[String(a.selectionId)], lauf = Array.isArray(d.runners) ? d.runners.find((x) => x && String(x.id != null ? x.id : x.selectionId) === String(a.selectionId)) : null;
@@ -306,7 +353,7 @@
     return { ok: true, wetten, markt, bildFehler: bild && bild.fehler ? String(bild.fehler).slice(0, 60) : null };
   }
   async function anmeldung() {
-    try { const r = await lies("account/login/status"); return { ok: true, http: r.status, angemeldet: r.ok && r.j === true }; }
+    try { const r = await lies("account/login/status"), da = r.ok && r.j === true; angemeldet = da; if (da) vorratAuf(); else vorratWeg(); return { ok: true, http: r.status, angemeldet: da }; }
     catch (e) { return { ok: false, grund: hinweisFehler(e) }; }
   }
 
@@ -317,7 +364,7 @@
     if (_laeufe.has(nr)) return _laeufe.get(nr);
     if (laeuft) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: another order is running in this tab — nothing sent" });
     laeuft = true;
-    const p = setzen(a).then((r) => { if (r && r.gesendet === false) _laeufe.delete(nr); return r; }, (e) => ({ gesendet: true, unklar: true, grund: hinweisFehler(e) })).finally(() => { laeuft = false; });
+    const p = setzen(a).then((r) => { if (r && r.gesendet === false) _laeufe.delete(nr); return r; }, (e) => ({ gesendet: true, unklar: true, grund: hinweisFehler(e) })).finally(() => { laeuft = false; if (angemeldet === true) vorratAuf(); else vorratWeg(); });
     _laeufe.set(nr, p);
     while (_laeufe.size > 40) _laeufe.delete(_laeufe.keys().next().value);
     return p;
@@ -341,5 +388,5 @@
     if (!(a.sport == null || a.sport === "fb" || Object.prototype.hasOwnProperty.call(ZWEIWEG, String(a.sport)))) return Promise.resolve({ gesendet: false, status: "blocked", reason: "Orbit: sport " + String(a.sport).slice(0, 12) + " unknown in this page script — nothing sent" });
     return einmal(a);
   }
-  window.__engineOrbit = { kern: KERN, auftrag, geduldPreis };   // geduldPreis: reine Rechnung ohne Netz (fuer die Tests)
+  window.__engineOrbit = { kern: KERN, auftrag, geduldPreis, zu: vorratWeg };   // geduldPreis: reine Rechnung ohne Netz (fuer die Tests)
 })();
