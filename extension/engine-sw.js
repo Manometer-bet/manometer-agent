@@ -268,7 +268,7 @@ async function pushStatus(b, cfgState, force) {
     // ein Fehler/kein-Login liefert null und blockiert den Heartbeat NICHT.
     const balances = {};
     for (const k of (loc.books || [])) {
-      try { if (ADAPTERS[k] && typeof ADAPTERS[k].balance === "function") { const bal = await ADAPTERS[k].balance(k); if (bal) balances[k] = bal; } } catch (_) {}
+      try { if (ADAPTERS[k] && typeof ADAPTERS[k].balance === "function") { const bal = await ADAPTERS[k].balance(k, ctx); if (bal) balances[k] = bal; } } catch (_) {}
     }
     const st = {
       ts: Date.now(), executorId: b.executorId, engineVersion: ENGINE_VERSION, zweiteKopie: Number(await store.get("engineZweiteKopie", 0)) || 0,
@@ -565,7 +565,8 @@ async function tick() {
       // anderen Buecher warten nicht darauf. Hoechstens LANGE_MAX zugleich; darueber bleibt der Vorschlag liegen und kommt im naechsten Takt wieder.
       const lang = typeof adapter.lange === "function" && adapter.lange(p) === true;
       // 28.12.2026: Live zählt für sich, drei wartende Orders vor dem Anpfiff halten keine Live-Order auf.
-      const aufschlag = lang && !!p.aufschlag && Number(p.aufschlag.gilt) > 0;
+      // 02.01.2027: istAufschlag auch ohne lang. Eine Aufschlag-Order, die nicht mehr warten darf (Ende der Anmeldung), lehnt der Adapter ab; sie darf vorher keine Pause am Buch beginnen, sonst hielte sie normale Wetten auf.
+      const istAufschlag = !!p.aufschlag && Number(p.aufschlag.gilt) > 0, aufschlag = lang && istAufschlag;
       if (aufschlag && Object.keys(_lange).filter((k) => _lange[k] && _lange[k].gilt).length >= AUFSCHLAG_MAX) continue;
       if (lang && !aufschlag && Object.keys(_lange).filter((k) => _lange[k] && !_lange[k].gilt && _lange[k].live === (p.live === true)).length >= LANGE_MAX) { if (!_gehalten[p.proposalId]) { _gehalten[p.proposalId] = true; await log("waiting " + p.proposalId + ": " + LANGE_MAX + " patient orders running"); } continue; }
       // 30.12.2026: Aufschlag-Order und eine andere Wette auf dasselbe Spiel (engine-core.js aufschlagSpiel). Die Order wird sofort zurückgezogen; ist sie in 4 s weg, geht es gleich weiter, sonst im nächsten Takt.
@@ -596,27 +597,27 @@ async function tick() {
         continue;
       }
       const spiel = CORE.spielKennungen(p);
-      await lockSet(p.proposalId, "fired", Object.assign({ book: venue, eventId: String(p.bookRef.eventId), stake }, spiel.length ? { spiel, auf: aufschlag } : {}));
+      await lockSet(p.proposalId, "fired", Object.assign({ book: venue, eventId: String(p.bookRef.eventId), stake }, spiel.length ? { spiel, auf: istAufschlag } : {}));
       const versuchVorher = versuche[venue];
-      if (!aufschlag) await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
+      if (!istAufschlag) await nacheinander(async () => { const v = (await store.get("engineLetzterVersuch", {})) || {}; v[venue] = Date.now(); await store.set("engineLetzterVersuch", v); });   // vor dem Senden: Bricht der Worker mitten im Setzen ab, gilt die Pause trotzdem
       if (lang) {
         const l = _lange[p.proposalId] = { ts: Date.now(), stake, venue, live: p.live === true, weg: 0, gilt: aufschlag ? Number(p.aufschlag.gilt) : 0, giltBis: aufschlag ? Date.now() + AUFSCHLAG_GILT_MS : 0, spiel, ende: null };
         const wacht = setInterval(langeWacht, LANGE_WACHT_MS);
         await log((aufschlag ? "premium" : "patient") + " order at " + venue + " runs alongside: " + p.proposalId);
-        l.ende = setzenUndMelden(b, p, adapter, venue, stake, versuchVorher).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { clearInterval(wacht); delete _lange[p.proposalId]; });
-      } else { _setzt = true; try { await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher); } finally { _setzt = false; } }
+        l.ende = setzenUndMelden(b, p, adapter, venue, stake, versuchVorher, true).catch((e) => log("exception after placing (stays locked): " + String((e && e.message) || e))).finally(() => { clearInterval(wacht); delete _lange[p.proposalId]; });
+      } else { _setzt = true; try { await setzenUndMelden(b, p, adapter, venue, stake, versuchVorher, false); } finally { _setzt = false; } }
     }
   } finally { _busy = false; }
 }
 
 // Setzen und melden: Pause je Buch, Sperre, Quittung, Protokoll. 09.12.2026 aus tick() herausgezogen, damit ein langer Auftrag (siehe lang) denselben
 // Weg nebenher nehmen kann; der Ablauf ist unveraendert. Listen nur ueber nacheinander(), Sperren ueber lockSet/lockRelease (beide gereiht).
-async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher) {
+async function setzenUndMelden(b, p, adapter, venue, stake, versuchVorher, lang) {
   const t0 = Date.now();
   let res = null, threw = false;
   // Venue EXPLIZIT mitgeben: mystake/jackbit teilen sich ein Modul, dessen interne _brand-Variable
   // sonst dauerhaft "mystake" bleibt — jede Jackbit-Platzierung lief auf mystake.com (Fund 30.07.).
-  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue, zurueckgezogen: () => { const l = _lange[p.proposalId]; return !!l && (!!l.weg || (l.gilt > 0 && Date.now() > l.giltBis)); } })); }
+  try { res = await adapter.place(p, stake, Object.assign({}, ctx, { venue, lang, zurueckgezogen: () => { const l = _lange[p.proposalId]; return !!l && (!!l.weg || (l.gilt > 0 && Date.now() > l.giltBis)); } })); }
   catch (e) { threw = true; res = { reason: String((e && e.message) || e) }; await log("exception while placing (stays locked): " + res.reason); }
 
   const status = CORE.receiptStatus(res, threw);
