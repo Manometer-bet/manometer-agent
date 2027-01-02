@@ -55,6 +55,12 @@ const LIVE_GEDULD_MS = 45000, LIVE_ANNAHME_MS = 20000, TAB_BELEGT_MS = 300, TAB_
 // Aufschlag-Orders fragen alle 1,5 s nach (bis 18 s), jede andere Wette alle 0,3 s (bis 12 s) und hat Vorrang (_vorrang). Bisher fragte auch sie nur alle 1,5 s und gab nach 6 s auf: Live war sie damit
 // verloren, vor dem Anpfiff kam sie 45 s später. Den Preis prüft das Seiten-Script bei jedem Versuch neu.
 const AUFSCHLAG_LESEN_JE_MS = 1600, AUFSCHLAG_BELEGT_MS = 1500, AUFSCHLAG_BELEGT_MAX = 12;
+// 02.01.2027 SITZUNG: Orbit beendet eine Anmeldung rund 10 h nach dem Login (gemessen: 9 h 56 min bis 10 h 01 min). Danach lässt sich eine stehende Order weder lesen noch stornieren.
+// Darum endet jede wartende Order spätestens 9 h 50 min nach dem Login, und bis zur neuen Anmeldung geht keine neue wartende Order hinaus.
+// Sofortige Wetten laufen weiter. Der Login ist bekannt, wenn der Agent Orbit vorher abgemeldet gesehen hat; sonst (0) gilt keine Grenze. Ist Orbit nach 10 h 10 min noch angemeldet, hat sich in der Zwischenzeit
+// jemand neu angemeldet, ohne dass der Agent es sah. Am wahrscheinlichsten war das beim Ende der alten Anmeldung; als neuer Beginn gilt darum das Ende der alten (10 h). Rund um das Ende
+// fragt der Agent Orbit bei jedem Heartbeat, damit auch eine kurze Ab- und Anmeldung auffällt.
+const SITZUNG = "orbitSitzung", SITZUNG_SCHLUSS_MS = 590 * 60e3, SITZUNG_LAENGE_MS = 600 * 60e3, SITZUNG_IRRTUM_MS = 610 * 60e3, SITZUNG_LUECKE_MS = 10 * 60e3, PROBE_ENDE_MS = 15000, NACHFRAGE_MS = 2000;
 const LEITER = [[2, 0.01], [3, 0.02], [4, 0.05], [6, 0.1], [10, 0.2], [20, 0.5], [30, 1], [50, 2], [100, 5], [1000, 10]];   // Orbits Preisleiter (wie im Seiten-Script)
 
 export const id = "orbitxch";
@@ -139,25 +145,56 @@ async function seitenTab(ctx) {
 // ---- Stand fuer die Anzeige und den Heartbeat ------------------------------------------------------------------------------------------------
 let _auth = { ready: false, ts: 0, why: "" };
 function standMerken(ready, why) { _auth = { ready, ts: Date.now(), why }; }
-async function probeAuth() {
+// Beginn der Anmeldung (Abschnitt SITZUNG oben): ab = zuletzt abgemeldet gelesen, seit = Login, beide 0 = unbekannt. Nur eindeutige Auskünfte von Orbit zählen; „Tab zu“ oder „nicht lesbar“ ändern nichts.
+let _sitz = { seit: 0, ab: 0 }, _sitzGeladen = false, _sitzNeu = false;
+function sitzungLesung(an) {
+  const j = Date.now();
+  if (!an) _sitz = { seit: 0, ab: j };
+  // Zwischen „abgemeldet“ und „angemeldet“ liegt sonst höchstens eine Minute: der Login war frühestens bei der letzten abgemeldeten Auskunft. Nach einer langen Lücke (Browser war zu) zählt diese Auskunft selbst.
+  else if (_sitz.ab > 0) _sitz = { seit: j - _sitz.ab <= SITZUNG_LUECKE_MS ? _sitz.ab : j, ab: 0 };
+  else if (_sitz.seit > 0 && j - _sitz.seit > SITZUNG_IRRTUM_MS) _sitz = { seit: j - _sitz.seit < 2 * SITZUNG_LAENGE_MS ? _sitz.seit + SITZUNG_LAENGE_MS : 0, ab: 0 };   // viel später: nichts mehr bekannt
+  else return;
+  _sitzNeu = true;
+}
+async function sitzungLaden(ctx) {
+  if (_sitzGeladen || !ctx || typeof ctx.storageGet !== "function") return;
+  let v; try { v = await ctx.storageGet(SITZUNG); } catch (_) { return; }
+  if (_sitzGeladen) return;
+  _sitzGeladen = true;
+  if (!_sitzNeu && v && Number(v.seit) >= 0 && Number(v.ab) >= 0) _sitz = { seit: Math.min(Number(v.seit), Date.now()), ab: Math.min(Number(v.ab), Date.now()) };
+}
+async function sitzungMerken(ctx) {
+  if (!_sitzNeu || !ctx || typeof ctx.storageSet !== "function") return;
+  _sitzNeu = false;
+  try { await ctx.storageSet(SITZUNG, Object.assign({}, _sitz)); } catch (_) { _sitzNeu = true; }
+}
+const sitzungSchluss = () => (_sitz.seit > 0 ? _sitz.seit + SITZUNG_SCHLUSS_MS : Infinity);
+const ortszeit = (ts) => { const d = new Date(ts); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };   // für den Kontoinhaber, darum die Uhr seines Rechners
+async function probeAuth(ctx) {
+  await sitzungLaden(ctx);
   const tab = (await offeneTabs())[0];
   if (!tab) { standMerken(false, "Orbit tab not open — open orbitxch.com and sign in"); return _auth; }
   const grund = await kernBereit(tab.id);
   if (grund) { standMerken(false, "Orbit: " + grund); return _auth; }
-  const a = await imTab(tab.id, { art: "anmeldung" }, OFFEN_MS);
+  let a = await imTab(tab.id, { art: "anmeldung" }, OFFEN_MS);
+  // Die erste Auskunft „abgemeldet“ zählt nicht allein: Eine einzelne Fehlerseite verschöbe sonst den bekannten Beginn der Anmeldung. Bestätigt wird sie nach 2 s.
+  if (a && a.ok && a.angemeldet !== true && !(_sitz.ab > 0)) { await sleep(NACHFRAGE_MS); a = await imTab(tab.id, { art: "anmeldung" }, OFFEN_MS); }
   if (!a || !a.ok) standMerken(false, "Orbit: sign-in state not readable" + (a && (a.grund || a.error) ? " (" + (a.grund || a.error) + ")" : ""));
   else if (a.http === 403) standMerken(false, "Orbit refuses this network exit (HTTP 403)");
-  else standMerken(a.angemeldet === true, a.angemeldet === true ? "signed in" : "signed out — sign in at orbitxch.com");
+  else { if (a.angemeldet === true || (Number(a.http) < 500 && a.http !== 429)) sitzungLesung(a.angemeldet === true); /* ein Serverfehler ist keine Abmeldung. Den genauen Code, mit dem Orbit „abgemeldet“ sagt, kennen wir nicht; darum zählt jede andere Antwort */ standMerken(a.angemeldet === true, a.angemeldet === true ? "signed in" : "signed out — sign in at orbitxch.com"); }
+  await sitzungMerken(ctx);
   return _auth;
 }
 export function arm() { /* nichts vorzuwaermen — die Sitzung lebt in der Seite */ }
 export function status() {
   if (!_auth.ts || Date.now() - _auth.ts > STAND_GILT_MS) return { ready: false, detail: "sign-in not checked yet (keep orbitxch.com open and signed in)" };
-  return { ready: !!_auth.ready, detail: _auth.why || (_auth.ready ? "signed in" : "not signed in") };
+  const detail = _auth.why || (_auth.ready ? "signed in" : "not signed in");
+  return { ready: !!_auth.ready, detail: _auth.ready && _sitz.seit > 0 ? detail + " · Orbit ends this sign-in at about " + ortszeit(_sitz.seit + SITZUNG_LAENGE_MS) : detail };
 }
 // Der Heartbeat ruft balance() fuer aktive Buecher: hier nur als Anmelde-Probe (wie Superbet). Den Kontostand fuehrt Orbit nur im General-Socket → null.
-export async function balance() {
-  if (Date.now() - _auth.ts >= PROBE_ALLE_MS) await probeAuth();
+export async function balance(_buch, ctx) {
+  const amEnde = _sitz.seit > 0 && Date.now() - _sitz.seit > SITZUNG_SCHLUSS_MS - 5 * 60e3;
+  if (Date.now() - _auth.ts >= (amEnde ? PROBE_ENDE_MS : PROBE_ALLE_MS)) await probeAuth(ctx);
   return null;
 }
 
@@ -310,11 +347,11 @@ const istAufschlag = (p) => !!(p && p.aufschlag && typeof p.aufschlag === "objec
 const istLive = (p) => !!p && (p.live === true || !!(p.eventIdentity && p.eventIdentity.live === true));
 function geduldBis(p, jetzt) {
   if (!p) return 0;
-  const ts = Number(p.tsCreated), ttl = Number(p.ttlMs), start = Number(p.startsTs);
+  const ts = Number(p.tsCreated), ttl = Number(p.ttlMs), start = Number(p.startsTs), schluss = sitzungSchluss();   // 02.01.2027: keine wartende Order über das Ende der Anmeldung hinaus
   if (!(ts > 0) || !(ttl > 0)) return 0;
-  if (istAufschlag(p)) { const b = Math.min(ts + ttl - GEDULD_RESERVE_MS, jetzt + AUFSCHLAG_MS, !istLive(p) && start > 0 ? start - VOR_ANPFIFF_MS : Infinity); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
-  if (istLive(p)) { const b = Math.min(ts + ttl - GEDULD_RESERVE_MS, jetzt + LIVE_GEDULD_MS); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
-  const bis = Math.min(ts + ttl - GEDULD_RESERVE_MS, start > 0 ? start - VOR_ANPFIFF_MS : Infinity);
+  if (istAufschlag(p)) { const b = Math.min(schluss, ts + ttl - GEDULD_RESERVE_MS, jetzt + AUFSCHLAG_MS, !istLive(p) && start > 0 ? start - VOR_ANPFIFF_MS : Infinity); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
+  if (istLive(p)) { const b = Math.min(schluss, ts + ttl - GEDULD_RESERVE_MS, jetzt + LIVE_GEDULD_MS); return b - jetzt >= GEDULD_MIN_MS ? b : 0; }
+  const bis = Math.min(schluss, ts + ttl - GEDULD_RESERVE_MS, start > 0 ? start - VOR_ANPFIFF_MS : Infinity);
   return bis - jetzt >= GEDULD_MIN_MS ? bis : 0;
 }
 // Die Engine laesst einen langen Auftrag nebenher laufen (engine-sw.js), damit die anderen Buecher nicht warten.
@@ -472,14 +509,15 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   }
   const v = vorschlagLesen(p, stakeEur);
   if (v.fehler) return nein(v.fehler);
+  await sitzungLaden(ctx);
   const offenTab = await seitenTab(ctx);
   if (offenTab.error) { standMerken(false, "Orbit: " + offenTab.error); return nein("Orbit: " + offenTab.error); }
   const tabId = offenTab.tabId;
   // 28.12.2026: Der laengere Live-Vorschlag (75 s) ist nur zum Warten da. Angenommen wird er wie bisher nur in den ersten 20 s, der Preis waere sonst alt.
   if (v.live && Number(p.ttlMs) > LIVE_ANNAHME_MS && Date.now() - Number(p.tsCreated) > LIVE_ANNAHME_MS) return nein("Orbit: live proposal not reached within " + LIVE_ANNAHME_MS / 1000 + " s");
   if ((v.live || v.aufschlag) && zurueckgezogen(ctx)) return nein("Orbit: " + RUECKZUG);
-  const bis = geduldBis(p, Date.now());   // 09.12.2026: mit genug Restzeit geduldig (Abschnitt GEDULD); 28.12.2026 auch live
-  if (v.aufschlag && !bis) return nein("Orbit: too little time left for a premium order");
+  const bis = ctx.lang === false ? 0 : geduldBis(p, Date.now());   // 02.01.2027: ctx.lang = Entscheidung der Engine (lange oben). Läuft der Auftrag nicht nebenher, darf er auch nicht warten, sonst stünde der ganze Takt. 09.12.2026: mit genug Restzeit geduldig (Abschnitt GEDULD); 28.12.2026 auch live
+  if (v.aufschlag && !bis) return nein(sitzungSchluss() - Date.now() < GEDULD_MIN_MS ? "Orbit: no new waiting orders, Orbit ends this sign-in at about " + ortszeit(_sitz.seit + SITZUNG_LAENGE_MS) + " — sign in again at orbitxch.com" : "Orbit: too little time left for a premium order");
   ctx.log(`orbitxch: Auswahl ${v.selectionId} · Markt ${v.marketId} · Spiel ${v.eventId} (${v.sel}${v.scope === "h1" ? ", 1. Halbzeit (HALF_TIME)" : ""}, Buch-Sicht) · ${v.live ? "live" : "vor dem Anpfiff"} · BACK ${v.einsatz} € @ ≥${v.minOdds} effektiv${bis ? " · geduldig bis " + uhrzeit(bis) + " UTC" : ""}`);
   if (!(await merkeSenden(ctx, nr))) return nein("Orbit: order number could not be saved");
 
@@ -501,7 +539,7 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   if (a && a.gesendet === false && !a.error) {
     await vergiss(ctx, nr);
     const reason = a.fehltKern ? "Orbit: the page was reloaded before the order — nothing sent" : String(a.reason || "Orbit: not sent — nothing sent");
-    if (/not signed in/.test(reason)) standMerken(false, "signed out — sign in at orbitxch.com");
+    if (/not signed in/.test(reason)) { standMerken(false, "signed out — sign in at orbitxch.com"); _auth.ts -= PROBE_ALLE_MS; }   // der nächste Heartbeat fragt gleich nach, damit der neue Login auffällt
     else if (/HTTP 403/.test(reason)) standMerken(false, "Orbit refuses this network exit (HTTP 403)");
     ctx.log("orbitxch: nicht gesendet · " + reason.slice(0, 200));
     return nein(reason, { odds: a.odds, cur: a.cur });
@@ -511,12 +549,12 @@ async function setzenEinmal(p, stakeEur, ctx, nr) {
   const roh = Number(a.roh), grenze = Number(a.grenze), oddsMarkt = effektiv(roh);
   if (a.unklar) return await fertig({ status: "uncertain", reason: "Orbit: order UNCLEAR (" + String(a.grund || "?").slice(0, 100) + ") — check Orbit", odds: oddsMarkt });
   if (a.abgelehnt) {
-    if (/not signed in/.test(String(a.grund))) standMerken(false, "signed out — sign in at orbitxch.com");
+    if (/not signed in/.test(String(a.grund))) { standMerken(false, "signed out — sign in at orbitxch.com"); _auth.ts -= PROBE_ALLE_MS; }
     return await fertig({ status: "failed", reason: "Orbit refused the order: " + String(a.grund || "?").slice(0, 140) });
   }
   if (a.ok !== true || !a.offerId) return await fertig({ status: "uncertain", reason: "Orbit: order accepted without an order number — check Orbit", odds: oddsMarkt });
   const ticket = String(a.offerId), zt = a.zeiten || {};
-  standMerken(true, "signed in");
+  sitzungLesung(true); standMerken(true, "signed in"); await sitzungMerken(ctx);
   ctx.log(`orbitxch: Order ${ticket} angenommen nach ${Date.now() - t0} ms · Konto ${zt.konto != null ? zt.konto : "?"} ms · Markt ${zt.markt != null ? zt.markt : "?"} ms · Preisbild ${zt.bild != null ? zt.bild : "?"} ms${zt.bereit ? " (Leitung stand bereit)" : ""} · Senden ${zt.senden != null ? zt.senden : "?"} ms`);
   if (bis) return await geduldWarten(p, v, ctx, nr, tabId, bis, a, fertig, spaeter);
   try {
